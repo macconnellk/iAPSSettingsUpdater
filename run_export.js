@@ -23,6 +23,10 @@ const OUTPUT_FILES = ['copy.md', 'export.json', 'raw_fetch.json'];
 const REPLAY_NS_URL = 'https://ns.example', REPLAY_SHEETS_URL = 'https://sheets.example/exec', REPLAY_TOKEN = 'fixture';
 // DEF-320. A request with no reply: 90 s per request; 30 s for whatever is still in flight once the Copy is taken; 10 min for the run.
 const REQUEST_TIMEOUT_MS = 90000, SETTLE_MS = 30000, RUN_TIMEOUT_MS = 600000;
+// DEF-321. Through the cloud proxy the sheet write lands and its reply never arrives, so a write with no reply is confirmed by
+// reading the sheet back: doPost stores the payload's timestamp on the row, and a row carrying it (within 1 s: the sheet may
+// drop milliseconds) is the write. The tolerance is not a timezone allowance; an offset shows up as closestTimestamp.
+const READBACK_ATTEMPTS = 3, READBACK_GAP_MS = 5000, READBACK_TOLERANCE_MS = 1000;
 const DRAINED_ERROR = 'the event loop drained before the export finished (a request never completed)';
 const span = (ms) => (ms >= 60000 ? (ms / 60000) + ' min' : ms >= 1000 ? (ms / 1000) + ' s' : ms + ' ms');
 // Node's fetch uses HTTPS_PROXY only when NODE_USE_ENV_PROXY=1. 'reexec': the CLI restarted itself with it; 'env': the caller set it.
@@ -106,10 +110,11 @@ const loadBuild = (htmlPath, sandbox) => {
     return { title };
 };
 
-// opts: { html, out, token, baseUrl, log: 'off' | 'on', raw, fetchImpl, say, env, requestTimeoutMs, settleMs, runTimeoutMs }. Resolves { exitCode, report }.
+// opts: { html, out, token, baseUrl, log: 'off' | 'on', raw, fetchImpl, say, env, requestTimeoutMs, settleMs, runTimeoutMs, readbackAttempts, readbackGapMs }. Resolves { exitCode, report }.
 const runExport = (opts) => {
     const t0 = Date.now(), out = opts.out, replay = !!opts.raw;
     const requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, settleMs = opts.settleMs ?? SETTLE_MS, runTimeoutMs = opts.runTimeoutMs ?? RUN_TIMEOUT_MS;
+    const readbackAttempts = opts.readbackAttempts ?? READBACK_ATTEMPTS, readbackGapMs = opts.readbackGapMs ?? READBACK_GAP_MS;
     const token = replay ? null : (opts.token || null), redact = makeRedactor(token);
     const say = opts.say || ((line) => console.log(line));
     const warnings = [], warn = (w) => { if (warnings.length < 200) warnings.push(redact(w).slice(0, 600)); };
@@ -123,7 +128,8 @@ const runExport = (opts) => {
         if (finished) return finished;
         if (exitCode !== 0 && timeouts.length && !/timed out/.test(String(error))) error = String(error) + ' — ' + timeouts.slice(0, 3).join('; ');
         report.durationMs = Date.now() - t0; report.ok = exitCode === 0;
-        report.posts = posts.map(p => ({ url: redact(p.url), sent: p.sent === true, confirmed: p.sent === true ? p.confirmed === true : null, payloadKeys: p.payloadKeys }));
+        report.posts = posts.map(p => ({ url: redact(p.url), sent: p.sent === true, confirmed: p.sent === true ? p.confirmed === true : null, confirmedBy: p.sent === true ? (p.confirmedBy || null) : null,
+                                         payloadTimestamp: p.payloadTimestamp ?? null, payloadKeys: p.payloadKeys, ...(p.readback ? { readback: p.readback } : {}) }));
         report.postsSuppressed = posts.filter(p => p.sent !== true).length;
         if (error) report.error = redact(error).slice(0, 2000);
         if (out) { fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, 'run_report.json'), JSON.stringify(report, null, 2)); }
@@ -177,8 +183,9 @@ const runExport = (opts) => {
         const sandboxFetch = (url, init) => {
             const method = String((init && init.method) || 'GET').toUpperCase();
             if (method === 'GET') { const p = Promise.resolve().then(() => upstream(url, init)); track(p, 'GET ' + String(url)); return p; }
-            let payloadKeys = null; try { payloadKeys = Object.keys(JSON.parse(init.body)); } catch (e) { payloadKeys = null; }
-            const post = { url: String(url), payloadKeys, sent: false, confirmed: null };
+            let payload = null; try { payload = JSON.parse(init.body); } catch (e) { payload = null; }
+            const payloadKeys = (payload && typeof payload === 'object') ? Object.keys(payload) : null;
+            const post = { url: String(url), payloadKeys, sent: false, confirmed: null, confirmedBy: null, payloadTimestamp: null };
             const toLogScript = logScriptUrl !== null && String(url) === logScriptUrl;
             if (opts.log !== 'on' || !toLogScript) {
                 if (opts.log === 'on' && !toLogScript) warn('a ' + method + ' to a URL that is not the Log Script URL was not sent: ' + String(url));
@@ -186,8 +193,9 @@ const runExport = (opts) => {
                 return Promise.resolve({ ok: true, status: 0, type: 'opaque', json: async () => ({}), text: async () => '' });
             }
             post.sent = true; posts.push(post);
+            if (payload && typeof payload.timestamp === 'string' && Number.isFinite(Date.parse(payload.timestamp))) post.payloadTimestamp = payload.timestamp;
             const p = Promise.resolve().then(() => (replay ? { ok: true, status: 200, json: async () => ({}), text: async () => '' } : upstream(url, init)));
-            p.then(() => { post.confirmed = true; }, () => { post.confirmed = false; });
+            p.then(() => { post.confirmed = true; post.confirmedBy = 'reply'; }, () => { post.confirmed = false; });
             track(p, method + ' ' + String(url), post); return p;
         };
 
@@ -258,9 +266,40 @@ const runExport = (opts) => {
         clearTimeout(settleTimer);
         if (finished) return finished;
         const open = inflight.filter(e => !e.settled);
-        open.filter(e => e.post).forEach(e => { e.post.confirmed = false; warn('sheet write sent, no reply within ' + span(settleMs)); });
         const stuck = open.filter(e => !e.post);
         if (stuck.length) return finish(1, 'a request did not complete within ' + span(settleMs) + ' of the Copy: ' + stuck.slice(0, 3).map(e => e.label).join('; '));
+        // a sheet write with no reply (or a failed one) is looked for on the sheet; whatever the read finds, the Copy is written
+        const readSheet = async () => {
+            const res = await upstream(logScriptUrl + '?action=read&days=1', { redirect: 'follow' });
+            if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : 'no response'));
+            const text = String(await res.text()), wrapped = text.match(/^\s*[A-Za-z_$][\w$.]*\s*\(([\s\S]*)\)\s*;?\s*$/);
+            let data; try { data = JSON.parse(wrapped ? wrapped[1] : text); } catch (e) { throw new Error('the read is not JSON: ' + text.slice(0, 80).replace(/\s+/g, ' ')); }
+            if (!data || data.success === false || !Array.isArray(data.entries)) throw new Error('the read did not succeed' + (data && data.error ? ': ' + String(data.error).slice(0, 120) : ''));
+            return data.entries;
+        };
+        for (const post of posts.filter(p => p.sent === true && p.confirmedBy !== 'reply')) {
+            post.confirmed = false;
+            if (post.payloadTimestamp === null) { warn('sheet write sent; no timestamp to confirm it by'); continue; }
+            const want = Date.parse(post.payloadTimestamp), rb = { attempts: 0, entries: null, closestTimestamp: null, payloadTimestamp: post.payloadTimestamp };
+            let lastError = null, found = false;
+            for (let i = 0; i < readbackAttempts && !found; i++) {
+                if (finished) return finished;
+                if (i > 0) await new Promise((resolve) => setTimeout(resolve, readbackGapMs));
+                rb.attempts = i + 1;
+                try {
+                    const stamps = (await readSheet()).map(e => (e ? e.timestamp : null));
+                    const dated = stamps.map(t => ({ t, ms: Date.parse(t) })).filter(x => Number.isFinite(x.ms)).sort((x, y) => Math.abs(x.ms - want) - Math.abs(y.ms - want));
+                    rb.entries = stamps.length; rb.closestTimestamp = dated.length ? String(dated[0].t) : null;
+                    found = dated.length > 0 && Math.abs(dated[0].ms - want) <= READBACK_TOLERANCE_MS;
+                } catch (e) { lastError = redact((e && e.message) || e).slice(0, 300); }
+            }
+            post.readback = rb;
+            if (post.confirmedBy === 'reply') continue;
+            if (found) { post.confirmed = true; post.confirmedBy = 'readback'; }
+            else if (rb.entries !== null) warn('sheet write not found on read-back');
+            else warn('sheet write sent; read-back failed: ' + lastError);
+        }
+        if (finished) return finished;
 
         const text = captured.clipboard || captured.text || '';
         if (!text) return finish(1, 'the build produced no Copy: ' + (errorLines.slice(-3).join(' | ') || 'no error was logged') + ((captured.alerts || []).length ? ' — alert: ' + captured.alerts.join(' | ') : ''));
