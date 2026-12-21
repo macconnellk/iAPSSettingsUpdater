@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Daily Insulin Settings Review v4.4.0</title>
+    <title>Daily Insulin Settings Review v4.4.1</title>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
@@ -3049,7 +3049,12 @@
         // Hypo Treatment preset running. 20 min = four CGM readings at the 5-min cadence plus the treat-then-log delay.
         const RESCUE_LOOKBACK_MIN = 20;
         const RESCUE_PRESET_NAMES = ['Hypo Treatment', 'Hypo Treatment Plus'];
-        const RESCUE_RULE = 'rescue = BG < 70 within 20 min before the entry (inclusive), OR an active override named Hypo Treatment / Hypo Treatment Plus at the entry; declared on the record; episodes, plans and pairing are unchanged (DEF-311)';
+        // DEF-319: a rescue isn't bolused; a meal is. A bolused breakfast 18 min after a single low reading (Dec 21) read as the low's
+        // treatment, so an entry whose paired meal bolus covers a real share of its own plan is never a rescue, on either arm. On the
+        // 14 filed raws a low treated with carbs and a token bolus sits at 0.20–0.21 of plan (15 g with 0.2 U, Sep 25) and real meal
+        // boluses start at 0.45 (calculator IOB subtraction, presets); nothing falls between, and 0.35 sits in that gap.
+        const RESCUE_GUARD_MIN_SHARE = 0.35;
+        const RESCUE_RULE = 'rescue = (BG < 70 within 20 min before the entry (inclusive), OR an active override named Hypo Treatment / Hypo Treatment Plus at the entry) AND no paired meal bolus of at least ' + RESCUE_GUARD_MIN_SHARE + ' × the entry\'s plan (grams ÷ CR at the entry; pairing from ledgerPairMealBoluses, SMBs never pair; no CR → no guard, counted in rescueGuardNoCr); declared on the record; episodes, plans and pairing are unchanged (DEF-311, DEF-319)';
         const buildEventLedger = ({ findings, findingsBasis = 'unstated', suppressed, nightscoutData, schedules, profileHistory = [], analysisWindowDays = null, now = new Date() }) => {
             // DEF-247 (v4.1.1): every as-of in this builder is the FETCH's, not the render's.
             const ledgerAsOf = nightscoutData?.fetchedAt ?? null;
@@ -3360,7 +3365,7 @@
             const windowEntries = treatments.filter(t => t && t.created_at && t.carbs > 0).sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
                 .filter(t => { const at = new Date(t.created_at).getTime(); return at >= mealWindow.startMs && at <= mealWindow.endMs; });
             const governing = windowEntries.filter((e, i) => { const n = windowEntries[i + 1]; return !n || !ledgerMealEpisode(n, treatments, deviceStatus).some(x => sameEntry(x, e)); });
-            const rescueOf = (entry) => {
+            const rescueOf = (entry, pairedBolus, crAtEntry) => {
                 const at = new Date(entry.created_at).getTime(), from = at - RESCUE_LOOKBACK_MIN * 60000;
                 let bgMinBefore = null, bgMinBeforeTime = null;
                 glucose.forEach(r => { if (!r || !Number.isFinite(r.sgv)) return; const t = new Date(r.dateString).getTime(); if (!(t >= from && t <= at)) return;
@@ -3368,19 +3373,31 @@
                 const presetActive = overrideAtTime(ledgerOverride, entry.created_at);
                 const byBg = bgMinBefore != null && bgMinBefore < 70;
                 const byPreset = presetActive.active === true && RESCUE_PRESET_NAMES.includes(presetActive.preset);
-                return { rescue: byBg || byPreset, by: byBg && byPreset ? 'both' : byBg ? 'bg' : byPreset ? 'preset' : null, bgMinBefore, bgMinBeforeTime,
-                         preset: presetActive.preset ?? null, presetUnknown: presetActive.active === true && presetActive.preset == null };
+                const crUsable = Number.isFinite(crAtEntry) && crAtEntry > 0;
+                const share = (pairedBolus != null && crUsable) ? pairedBolus.insulin / (entry.carbs / crAtEntry) : null;
+                const bolusGuard = share !== null && share + 1e-9 >= RESCUE_GUARD_MIN_SHARE;
+                const rescue = (byBg || byPreset) && !bolusGuard;
+                return { rescue, by: !rescue ? null : byBg && byPreset ? 'both' : byBg ? 'bg' : 'preset', bgMinBefore, bgMinBeforeTime,
+                         preset: presetActive.preset ?? null, presetUnknown: presetActive.active === true && presetActive.preset == null,
+                         armFired: byBg || byPreset, wouldHaveQualified: (byBg || byPreset) && bolusGuard, pairedBolusTime: pairedBolus != null ? new Date(pairedBolus.created_at).toISOString() : null,
+                         pairedBolusShareOfPlan: share === null ? null : Math.round(share * 100) / 100, guardNoCr: (byBg || byPreset) && pairedBolus != null && !crUsable };
             };
-            let rescueEntries = 0, rescuePresetUnknownEntries = 0;
+            let rescueEntries = 0, rescuePresetUnknownEntries = 0, rescueBolusGuardedEntries = 0, rescueGuardNoCr = 0;
             const mealEpisodes = governing.map(g => {
                 const episode = ledgerMealEpisode(g, treatments, deviceStatus);
-                const read = episode.map(c => ({ c, r: rescueOf(c) })), flagged = read.filter(x => x.r.rescue);
+                const pairs = ledgerPairMealBoluses(episode, treatments);
+                const crEntries = episode.map(c => ledgerEntryAt(mealCrAt(c.created_at), new Date(c.created_at)));
+                const read = episode.map((c, i) => ({ c, r: rescueOf(c, pairs[i].bolus, crEntries[i] ? crEntries[i].value : null) })), flagged = read.filter(x => x.r.rescue);
                 const rescue = { entries: flagged.length, grams: flagged.reduce((a, x) => a + x.c.carbs, 0), entryTimes: flagged.map(x => new Date(x.c.created_at).toISOString()),
-                                 by: { bg: flagged.filter(x => x.r.by === 'bg').length, preset: flagged.filter(x => x.r.by === 'preset').length, both: flagged.filter(x => x.r.by === 'both').length } };
-                rescueEntries += rescue.entries; rescuePresetUnknownEntries += read.filter(x => x.r.presetUnknown).length;
+                                 by: { bg: flagged.filter(x => x.r.by === 'bg').length, preset: flagged.filter(x => x.r.by === 'preset').length, both: flagged.filter(x => x.r.by === 'both').length },
+                                 bolusGuarded: read.filter(x => x.r.wouldHaveQualified).length,
+                                 bolusShares: read.filter(x => x.r.armFired && x.r.pairedBolusTime !== null)
+                                     .map(x => ({ entryTime: new Date(x.c.created_at).toISOString(), share: x.r.pairedBolusShareOfPlan, guarded: x.r.wouldHaveQualified })) };
+                rescueEntries += rescue.entries; rescuePresetUnknownEntries += read.filter(x => x.r.presetUnknown).length; rescueBolusGuardedEntries += rescue.bolusGuarded;
+                rescueGuardNoCr += read.filter(x => x.r.guardNoCr).length;
                 const episodeGrams = episode.reduce((a, c) => a + c.carbs, 0);
-                const p = ledgerEpisodePlan(episode, ledgerPairMealBoluses(episode, treatments), treatments, crS, mealCrAt, deviceStatus, ledgerOverride);
-                const crBlocks = [...new Set(episode.map(c => { const e = ledgerEntryAt(mealCrAt(c.created_at), new Date(c.created_at)); return e ? e.time : null; }).filter(x => x !== null))];
+                const p = ledgerEpisodePlan(episode, pairs, treatments, crS, mealCrAt, deviceStatus, ledgerOverride);
+                const crBlocks = [...new Set(crEntries.map(e => e ? e.time : null).filter(x => x !== null))];
                 const record = { governingEntryTime: new Date(g.created_at).toISOString(), firstEntryTime: new Date(episode[0].created_at).toISOString(), entries: episode.length,
                     grams: episodeGrams, rescue, gramsNonRescue: episodeGrams - rescue.grams, rescueOnly: rescue.entries === episode.length, crBlocks,
                     expectedUnits: p.expectedUnits, deliveredUnits: p.deliveredUnits, deliveredShareOfPlan: p.deliveredShareOfPlan,
@@ -3409,7 +3426,7 @@
             const mealPlans = { records: mealEpisodes.map(m => m.record),
                 meta: { windowStart: mealWindow.start, windowEnd: mealWindow.end, episodes: mealEpisodes.length, entries: windowEntries.length, profileLookups: mealTally,
                         ledgerEventsUnplaced: { count: unplaced.length, events: unplaced }, ledgerEventsWithoutPlan: withoutPlan,
-                        rescueRule: RESCUE_RULE, rescueEntries, rescuePresetUnknownEntries,
+                        rescueRule: RESCUE_RULE, rescueEntries, rescuePresetUnknownEntries, rescueBolusGuardedEntries, rescueGuardNoCr,
                         basis: 'one plan per carb episode in the analysis window, from the same builders as eventLedger[].plan; identical to it where an event exists; declared only, nothing reads it',
                         asOfBasis: 'dataFetchedAt' } };
             return { eventLedger: ledger, eventCensus: census, profileLookups: profileTally, mealPlans };
@@ -14081,7 +14098,7 @@
                 if (primaryBundlesCheck.length === 0 && !hasUrgent && basalRatioOk && tirOk && veryLowOk && !hasSignificantSignals && !hasDivergences) {
                     return atExportBoundary({
                         meta: {
-                            version: '4.4.0',
+                            version: '4.4.1',
                             timestamp: new Date().toISOString(),
                             localTimestamp: new Date().toLocaleString(),
                             analysisWindow: config.basalSignalWindow || 7,
@@ -14612,7 +14629,7 @@
                 // Assemble structured export
                 const structured = {
                     meta: {
-                        version: '4.4.0',
+                        version: '4.4.1',
                         timestamp: new Date().toISOString(),
                         localTimestamp: new Date().toLocaleString(),
                         analysisWindow: config?.analysisWindow || 7,
@@ -20144,7 +20161,7 @@
                                     <h1 className="text-2xl font-bold text-white mb-1">
                                         Daily Insulin Settings Review
                                     </h1>
-                                    <p className="text-gray-400 text-sm">v4.4.0 — package: sleep-window low runs, hypo-mode entries, preset direction, null-sgv guard (DEF-306, 310, 307, 304) · sleep target beside BASE_BG (DEF-312) · rescue carbs declared (DEF-311) · carbs_hr labelled derived (DEF-315) · owner questions (DEF-305) · constraintBinding (DEF-314) · headless run_export.js (DEF-316)</p>
+                                    <p className="text-gray-400 text-sm">v4.4.1 — a carb entry with a paired meal bolus of at least 0.35 of its plan is never a rescue (DEF-319) · on the v4.4.0 package (DEF-304, 305, 306, 307, 310, 311, 312, 314, 315, 316)</p>
                                     {/* [DS-FETCH-SCREEN-START] DEF-273 (v4.2.1): the devicestatus fetch, chunk by chunk, where the owner can see it. */}
                                     {analysisResults?.nightscoutData?.deviceStatusFetch && (
                                         <p className="text-gray-500 text-xs mt-1">

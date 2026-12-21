@@ -11,14 +11,24 @@
 //
 // Writes copy.md, export.json, raw_fetch.json and run_report.json. On any failure it exits 1, writes run_report.json with
 // ok: false and writes NO copy.md: a partial Copy is never written. The token is never printed, logged or written.
+// Exit 0 is reached only through finish(0): a request that never completes ends in a timeout or the drained-loop failure,
+// never in a silent exit (DEF-320).
 // raw_fetch.json holds health data: it stays in the task's sandbox and is never committed.
 'use strict';
-const fs = require('fs'), path = require('path'), vm = require('vm');
+const fs = require('fs'), path = require('path'), vm = require('vm'), { spawnSync } = require('child_process');
 
 const DEFAULT_BASE_URL = 'https://bmac.us.nightscoutpro.com';
 const OUTPUT_FILES = ['copy.md', 'export.json', 'raw_fetch.json'];
 // replay mode mirrors the replay harness's own endpoints so its output can be compared with it byte for byte
 const REPLAY_NS_URL = 'https://ns.example', REPLAY_SHEETS_URL = 'https://sheets.example/exec', REPLAY_TOKEN = 'fixture';
+// DEF-320. A request with no reply: 90 s per request; 30 s for whatever is still in flight once the Copy is taken; 10 min for the run.
+const REQUEST_TIMEOUT_MS = 90000, SETTLE_MS = 30000, RUN_TIMEOUT_MS = 600000;
+const DRAINED_ERROR = 'the event loop drained before the export finished (a request never completed)';
+const span = (ms) => (ms >= 60000 ? (ms / 60000) + ' min' : ms >= 1000 ? (ms / 1000) + ' s' : ms + ' ms');
+// Node's fetch uses HTTPS_PROXY only when NODE_USE_ENV_PROXY=1. 'reexec': the CLI restarted itself with it; 'env': the caller set it.
+const proxySet = (env) => !!(env && (env.HTTPS_PROXY || env.https_proxy));
+const proxyMode = (env) => (!proxySet(env) || env.NODE_USE_ENV_PROXY !== '1') ? 'none' : env.RUN_EXPORT_REEXEC === '1' ? 'reexec' : 'env';
+const needsProxyReexec = (env) => proxySet(env) && env.NODE_USE_ENV_PROXY !== '1' && !env.RUN_EXPORT_REEXEC;
 
 const makeRedactor = (token) => {
     const forms = token ? [...new Set([token, encodeURIComponent(token)])].filter(Boolean) : [];
@@ -96,26 +106,39 @@ const loadBuild = (htmlPath, sandbox) => {
     return { title };
 };
 
-// opts: { html, out, token, baseUrl, log: 'off' | 'on', raw, fetchImpl, say }. Resolves { exitCode, report }.
-const runExport = async (opts) => {
+// opts: { html, out, token, baseUrl, log: 'off' | 'on', raw, fetchImpl, say, env, requestTimeoutMs, settleMs, runTimeoutMs }. Resolves { exitCode, report }.
+const runExport = (opts) => {
     const t0 = Date.now(), out = opts.out, replay = !!opts.raw;
+    const requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, settleMs = opts.settleMs ?? SETTLE_MS, runTimeoutMs = opts.runTimeoutMs ?? RUN_TIMEOUT_MS;
     const token = replay ? null : (opts.token || null), redact = makeRedactor(token);
     const say = opts.say || ((line) => console.log(line));
     const warnings = [], warn = (w) => { if (warnings.length < 200) warnings.push(redact(w).slice(0, 600)); };
-    const errorLines = [], posts = [], inflight = [], captured = {};
+    const errorLines = [], posts = [], inflight = [], timeouts = [], captured = {};
+    const track = (p, label, post = null) => { const e = { label, post, settled: false, replied: false }; e.p = p.then(() => { e.settled = true; e.replied = true; }, () => { e.settled = true; }); inflight.push(e); };
     const report = { ok: false, toolVersion: null, dataFetchedAt: null, durationMs: null, counts: { glucose: null, treatments: null, deviceStatus: null, profiles: null, historyRows: null },
-                     postsSuppressed: 0, mode: replay ? 'replay' : 'live', log: opts.log === 'on' ? 'on' : 'off', posts: [], warnings };
+                     postsSuppressed: 0, mode: replay ? 'replay' : 'live', log: opts.log === 'on' ? 'on' : 'off', proxy: proxyMode(opts.env), posts: [], warnings };
+    let finished = null;
+    const removeOutputs = () => OUTPUT_FILES.forEach(f => { try { const p = path.join(out || '.', f); if (out && fs.existsSync(p)) fs.unlinkSync(p); } catch (x) { /* nothing to remove */ } });
     const finish = (exitCode, error) => {
+        if (finished) return finished;
+        if (exitCode !== 0 && timeouts.length && !/timed out/.test(String(error))) error = String(error) + ' — ' + timeouts.slice(0, 3).join('; ');
         report.durationMs = Date.now() - t0; report.ok = exitCode === 0;
-        report.posts = posts.map(p => ({ url: redact(p.url), sent: p.sent === true, payloadKeys: p.payloadKeys }));
+        report.posts = posts.map(p => ({ url: redact(p.url), sent: p.sent === true, confirmed: p.sent === true ? p.confirmed === true : null, payloadKeys: p.payloadKeys }));
         report.postsSuppressed = posts.filter(p => p.sent !== true).length;
         if (error) report.error = redact(error).slice(0, 2000);
         if (out) { fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, 'run_report.json'), JSON.stringify(report, null, 2)); }
         say(redact(exitCode === 0 ? 'run_export: ok — v' + report.toolVersion + ', data fetched ' + report.dataFetchedAt + ', ' + report.durationMs + ' ms' : 'run_export: FAILED — ' + (error || 'unknown error')));
-        return { exitCode, report };
+        finished = { exitCode, report };
+        return finished;
     };
+    // Neither guard holds the process open. If nothing else does either, the loop drains and onDrained reports it at once.
+    const onDrained = () => { if (finished) return; removeOutputs(); finish(1, DRAINED_ERROR); process.exit(1); };
+    let watchdog = null;
+    const timedOut = new Promise((resolve) => { watchdog = setTimeout(() => { if (finished) return; removeOutputs(); resolve(finish(1, 'timed out after ' + span(runTimeoutMs))); }, runTimeoutMs); if (typeof watchdog.unref === 'function') watchdog.unref(); });
+    process.on('beforeExit', onDrained);
     const onRejection = (e) => warn('unhandled rejection: ' + ((e && e.message) || e));
     process.on('unhandledRejection', onRejection);
+    const main = async () => {
     try {
         if (!opts.html) return finish(1, 'missing --html');
         if (!out) return finish(1, 'missing --out');
@@ -130,8 +153,21 @@ const runExport = async (opts) => {
         // replay: the clock is pinned as the replay harness pins it — analysis at the raw's fetch, Copy at its capture
         let fixedNow = raw ? new Date(raw.meta.dataFetchedAt || raw.meta.capturedAt) : null;
         const copyGapMs = (raw && raw.meta.dataFetchedAt && raw.meta.capturedAt) ? new Date(raw.meta.capturedAt).getTime() - new Date(raw.meta.dataFetchedAt).getTime() : 0;
-        const upstream = replay ? makeFixtureFetch(fixture) : (opts.fetchImpl || globalThis.fetch);
-        if (typeof upstream !== 'function') return finish(1, 'no fetch implementation available (Node 22 or later is required)');
+        const source = replay ? makeFixtureFetch(fixture) : (opts.fetchImpl || globalThis.fetch);
+        if (typeof source !== 'function') return finish(1, 'no fetch implementation available (Node 22 or later is required)');
+        // live: a request whose caller set no signal gets one, and fails by name when it fires even if the transport ignores the signal
+        const upstream = replay ? source : (url, init) => {
+            if (init && init.signal) return source(url, init);
+            const signal = AbortSignal.timeout(requestTimeoutMs);
+            const named = () => new Error('request timed out after ' + span(requestTimeoutMs) + ': ' + String((init && init.method) || 'GET').toUpperCase() + ' ' + redact(String(url)).slice(0, 300));
+            return new Promise((resolve, reject) => {
+                const onAbort = () => { const e = named(); timeouts.push(e.message); warn(e.message); reject(e); };
+                signal.addEventListener('abort', onAbort, { once: true });
+                Promise.resolve().then(() => source(url, { ...(init || {}), signal })).then(
+                    (res) => { signal.removeEventListener('abort', onAbort); resolve(res); },
+                    (e) => { signal.removeEventListener('abort', onAbort); reject(signal.aborted ? named() : e); });
+            });
+        };
 
         // an apiSecret is refused by construction: the config the build reads carries an empty one
         const store = { nightscoutConfig: JSON.stringify({ baseUrl: replay ? REPLAY_NS_URL : String(opts.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''), apiSecret: '', token: replay ? REPLAY_TOKEN : token }) };
@@ -140,9 +176,9 @@ const runExport = async (opts) => {
 
         const sandboxFetch = (url, init) => {
             const method = String((init && init.method) || 'GET').toUpperCase();
-            if (method === 'GET') { const p = Promise.resolve().then(() => upstream(url, init)); inflight.push(p.catch(() => {})); return p; }
+            if (method === 'GET') { const p = Promise.resolve().then(() => upstream(url, init)); track(p, 'GET ' + String(url)); return p; }
             let payloadKeys = null; try { payloadKeys = Object.keys(JSON.parse(init.body)); } catch (e) { payloadKeys = null; }
-            const post = { url: String(url), payloadKeys, sent: false };
+            const post = { url: String(url), payloadKeys, sent: false, confirmed: null };
             const toLogScript = logScriptUrl !== null && String(url) === logScriptUrl;
             if (opts.log !== 'on' || !toLogScript) {
                 if (opts.log === 'on' && !toLogScript) warn('a ' + method + ' to a URL that is not the Log Script URL was not sent: ' + String(url));
@@ -151,7 +187,8 @@ const runExport = async (opts) => {
             }
             post.sent = true; posts.push(post);
             const p = Promise.resolve().then(() => (replay ? { ok: true, status: 200, json: async () => ({}), text: async () => '' } : upstream(url, init)));
-            inflight.push(p.catch(() => {})); return p;
+            p.then(() => { post.confirmed = true; }, () => { post.confirmed = false; });
+            track(p, method + ' ' + String(url), post); return p;
         };
 
         const line = (args) => args.map(a => (typeof a === 'string' ? a : (a instanceof Error || (a && a.message && a.stack)) ? a.message : (() => { try { return JSON.stringify(a); } catch (e) { return String(a); } })())).join(' ');
@@ -192,7 +229,7 @@ const runExport = async (opts) => {
                 catch (e) { return fail('response is not a JSONP callback with a JSON body (' + e.message + '): ' + String(text).slice(0, 80).replace(/\s+/g, ' ')); }
                 if (typeof sandbox.window[cb] === 'function') sandbox.window[cb](data);
             }).catch((e) => fail('request failed: ' + ((e && e.message) || e)));
-            inflight.push(p);
+            track(p, 'GET (history JSONP) ' + src);
         };
         const jsonpReplay = (script) => { const m = String(script.src).match(/callback=([^&]+)/); if (!m || typeof sandbox.window[m[1]] !== 'function') return;
             sandbox.window[m[1]](/days=14/.test(script.src) ? { ...fixture.sheets, entries: fixture.sheets.entries.slice(-14) } : fixture.sheets); };
@@ -215,7 +252,15 @@ const runExport = async (opts) => {
                 + (jsonpFailures.length ? ' — ' + jsonpFailures.slice(-2).join('; ') : ''));
         const r2 = sandbox.__render();
         await r2.copyForClaudeReview();
-        await Promise.allSettled(inflight);
+        // what is still in flight gets settleMs, no more: the sheet write has been seen to reach the sheet and never answer
+        let settleTimer = null;
+        await Promise.race([Promise.all(inflight.map(e => e.p)), new Promise((resolve) => { settleTimer = setTimeout(resolve, settleMs); })]);
+        clearTimeout(settleTimer);
+        if (finished) return finished;
+        const open = inflight.filter(e => !e.settled);
+        open.filter(e => e.post).forEach(e => { e.post.confirmed = false; warn('sheet write sent, no reply within ' + span(settleMs)); });
+        const stuck = open.filter(e => !e.post);
+        if (stuck.length) return finish(1, 'a request did not complete within ' + span(settleMs) + ' of the Copy: ' + stuck.slice(0, 3).map(e => e.label).join('; '));
 
         const text = captured.clipboard || captured.text || '';
         if (!text) return finish(1, 'the build produced no Copy: ' + (errorLines.slice(-3).join(' | ') || 'no error was logged') + ((captured.alerts || []).length ? ' — alert: ' + captured.alerts.join(' | ') : ''));
@@ -225,6 +270,7 @@ const runExport = async (opts) => {
         if (!exp || !exp.meta || !exp.meta.version) return finish(1, 'meta.version is absent from the export');
         const rawText = captured.rawBlob || null;
         if (token && [text, rawText || ''].some(s => s.includes(token))) return finish(1, 'the token value appears in an output; nothing was written');
+        if (finished) return finished;
 
         report.toolVersion = exp.meta.version; report.dataFetchedAt = exp.meta.dataFetchedAt ?? null;
         if (rawText) { try { const rp = JSON.parse(rawText), nd = rp.nightscoutData || {};
@@ -237,24 +283,35 @@ const runExport = async (opts) => {
         fs.writeFileSync(path.join(out, 'copy.md'), text);
         return finish(0, null);
     } catch (e) {
-        OUTPUT_FILES.forEach(f => { try { const p = path.join(out || '.', f); if (out && fs.existsSync(p)) fs.unlinkSync(p); } catch (x) { /* nothing to remove */ } });
+        if (finished) return finished;
+        removeOutputs();
         return finish(1, (e && e.message) || String(e));
-    } finally {
-        process.removeListener('unhandledRejection', onRejection);
     }
+    };
+    return Promise.race([main(), timedOut]).finally(() => {
+        clearTimeout(watchdog);
+        process.removeListener('beforeExit', onDrained);
+        process.removeListener('unhandledRejection', onRejection);
+    });
 };
 
-module.exports = { runExport, makeRedactor, makeFixtureFetch, fixtureOfRaw, parseArgs, readToken };
+module.exports = { runExport, makeRedactor, makeFixtureFetch, fixtureOfRaw, parseArgs, readToken, proxyMode, needsProxyReexec };
 
 if (require.main === module) {
+    const env = process.env;
+    process.exitCode = 1;
+    if (needsProxyReexec(env)) {
+        const r = spawnSync(process.execPath, process.argv.slice(1), { env: { ...env, NODE_USE_ENV_PROXY: '1', RUN_EXPORT_REEXEC: '1' }, stdio: 'inherit' });
+        process.exit(typeof r.status === 'number' ? r.status : 1);
+    }
     (async () => {
         let args;
         try { args = parseArgs(process.argv.slice(2)); }
         catch (e) { console.error('run_export: ' + e.message + '\nusage: node run_export.js --html index.html --out <dir> [--token-file <path>] [--base-url <url>] [--log=off|on] [--raw <raw_fetch.json>]'); process.exit(2); }
         let token = null;
-        try { token = args.raw ? null : readToken(process.env, args['token-file']); }
+        try { token = args.raw ? null : readToken(env, args['token-file']); }
         catch (e) { console.error('run_export: the token file could not be read'); process.exit(1); }
-        const { exitCode } = await runExport({ html: args.html, out: args.out, token, baseUrl: args['base-url'], log: args.log, raw: args.raw });
+        const { exitCode } = await runExport({ html: args.html, out: args.out, token, baseUrl: args['base-url'], log: args.log, raw: args.raw, env });
         process.exit(exitCode);
-    })();
+    })().catch(() => { console.error('run_export: FAILED — unexpected error'); process.exit(1); });
 }
