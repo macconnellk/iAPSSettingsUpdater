@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Daily Insulin Settings Review v4.2.11</title>
+    <title>Daily Insulin Settings Review v4.4.0</title>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
@@ -3044,6 +3044,12 @@
                     : `indeterminate — ${unpaired.length} unpaired non-SMB bolus(es) in the horizon; bounds only, no share`
             };
         };
+        // DEF-311: every carb entry is `Carb Correction`, so the type cannot tell a rescue from a snack; a rescue logged as carbs
+        // becomes COB and enters the meal plan. Owner rule (Dec 9, confirmed Dec 18): BG < 70 shortly before the entry, or the
+        // Hypo Treatment preset running. 20 min = four CGM readings at the 5-min cadence plus the treat-then-log delay.
+        const RESCUE_LOOKBACK_MIN = 20;
+        const RESCUE_PRESET_NAMES = ['Hypo Treatment', 'Hypo Treatment Plus'];
+        const RESCUE_RULE = 'rescue = BG < 70 within 20 min before the entry (inclusive), OR an active override named Hypo Treatment / Hypo Treatment Plus at the entry; declared on the record; episodes, plans and pairing are unchanged (DEF-311)';
         const buildEventLedger = ({ findings, findingsBasis = 'unstated', suppressed, nightscoutData, schedules, profileHistory = [], analysisWindowDays = null, now = new Date() }) => {
             // DEF-247 (v4.1.1): every as-of in this builder is the FETCH's, not the render's.
             const ledgerAsOf = nightscoutData?.fetchedAt ?? null;
@@ -3354,12 +3360,29 @@
             const windowEntries = treatments.filter(t => t && t.created_at && t.carbs > 0).sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
                 .filter(t => { const at = new Date(t.created_at).getTime(); return at >= mealWindow.startMs && at <= mealWindow.endMs; });
             const governing = windowEntries.filter((e, i) => { const n = windowEntries[i + 1]; return !n || !ledgerMealEpisode(n, treatments, deviceStatus).some(x => sameEntry(x, e)); });
+            const rescueOf = (entry) => {
+                const at = new Date(entry.created_at).getTime(), from = at - RESCUE_LOOKBACK_MIN * 60000;
+                let bgMinBefore = null, bgMinBeforeTime = null;
+                glucose.forEach(r => { if (!r || !Number.isFinite(r.sgv)) return; const t = new Date(r.dateString).getTime(); if (!(t >= from && t <= at)) return;
+                    if (bgMinBefore === null || r.sgv < bgMinBefore) { bgMinBefore = r.sgv; bgMinBeforeTime = new Date(t).toISOString(); } });
+                const presetActive = overrideAtTime(ledgerOverride, entry.created_at);
+                const byBg = bgMinBefore != null && bgMinBefore < 70;
+                const byPreset = presetActive.active === true && RESCUE_PRESET_NAMES.includes(presetActive.preset);
+                return { rescue: byBg || byPreset, by: byBg && byPreset ? 'both' : byBg ? 'bg' : byPreset ? 'preset' : null, bgMinBefore, bgMinBeforeTime,
+                         preset: presetActive.preset ?? null, presetUnknown: presetActive.active === true && presetActive.preset == null };
+            };
+            let rescueEntries = 0, rescuePresetUnknownEntries = 0;
             const mealEpisodes = governing.map(g => {
                 const episode = ledgerMealEpisode(g, treatments, deviceStatus);
+                const read = episode.map(c => ({ c, r: rescueOf(c) })), flagged = read.filter(x => x.r.rescue);
+                const rescue = { entries: flagged.length, grams: flagged.reduce((a, x) => a + x.c.carbs, 0), entryTimes: flagged.map(x => new Date(x.c.created_at).toISOString()),
+                                 by: { bg: flagged.filter(x => x.r.by === 'bg').length, preset: flagged.filter(x => x.r.by === 'preset').length, both: flagged.filter(x => x.r.by === 'both').length } };
+                rescueEntries += rescue.entries; rescuePresetUnknownEntries += read.filter(x => x.r.presetUnknown).length;
+                const episodeGrams = episode.reduce((a, c) => a + c.carbs, 0);
                 const p = ledgerEpisodePlan(episode, ledgerPairMealBoluses(episode, treatments), treatments, crS, mealCrAt, deviceStatus, ledgerOverride);
                 const crBlocks = [...new Set(episode.map(c => { const e = ledgerEntryAt(mealCrAt(c.created_at), new Date(c.created_at)); return e ? e.time : null; }).filter(x => x !== null))];
                 const record = { governingEntryTime: new Date(g.created_at).toISOString(), firstEntryTime: new Date(episode[0].created_at).toISOString(), entries: episode.length,
-                    grams: episode.reduce((a, c) => a + c.carbs, 0), crBlocks,
+                    grams: episodeGrams, rescue, gramsNonRescue: episodeGrams - rescue.grams, rescueOnly: rescue.entries === episode.length, crBlocks,
                     expectedUnits: p.expectedUnits, deliveredUnits: p.deliveredUnits, deliveredShareOfPlan: p.deliveredShareOfPlan,
                     budgetDeterminate: p.budgetDeterminate, budgetRatioLower: p.budgetRatioLower, budgetRatioUpper: p.budgetRatioUpper,
                     mealBolusUnits: p.mealBolusUnits, smbUnitsInHorizon: p.smbUnitsInHorizon, unpairedBolusUnits: p.unpairedBolusUnits, unpairedBolusCount: p.unpairedBolusCount,
@@ -3386,6 +3409,7 @@
             const mealPlans = { records: mealEpisodes.map(m => m.record),
                 meta: { windowStart: mealWindow.start, windowEnd: mealWindow.end, episodes: mealEpisodes.length, entries: windowEntries.length, profileLookups: mealTally,
                         ledgerEventsUnplaced: { count: unplaced.length, events: unplaced }, ledgerEventsWithoutPlan: withoutPlan,
+                        rescueRule: RESCUE_RULE, rescueEntries, rescuePresetUnknownEntries,
                         basis: 'one plan per carb episode in the analysis window, from the same builders as eventLedger[].plan; identical to it where an event exists; declared only, nothing reads it',
                         asOfBasis: 'dataFetchedAt' } };
             return { eventLedger: ledger, eventCensus: census, profileLookups: profileTally, mealPlans };
@@ -3516,7 +3540,7 @@
             glucose.forEach(r => {
                 const t = new Date(r.dateString).getTime();
                 if (t < safetyWindow.startMs || t > safetyWindow.endMs) return;
-                if (r.sgv < CONFIG.lowThreshold) {
+                if (Number.isFinite(r.sgv) && r.sgv < CONFIG.lowThreshold) {
                     if (cur && t - cur.lastMs <= 30 * 60000) { cur.lastMs = t; cur.readings.push(r); if (r.sgv < cur.bg) { cur.bg = r.sgv; cur.time = r.dateString; } addToRun(cur, r); }
                     else { if (cur) lowEvents.push(cur); cur = { time: r.dateString, bg: r.sgv, lastMs: t, readings: [r], runs: [], broken: false }; addToRun(cur, r); }
                 } else if (cur && Number.isFinite(r.sgv)) cur.broken = true;
@@ -3587,7 +3611,9 @@
             const lows = lowEvents.map((e, ei) => { const rec = findDeviceStatusAt(nightscoutData?.deviceStatus || [], new Date(e.time), { direction: 'before' }); const shape = lowShape(e);
                 return { time: new Date(e.time).toISOString(), bg: e.bg, hour: new Date(e.time).getHours(), netIob: rec ? extractIOB(rec) : null, basalIob: rec ? extractBasalIOB(rec) : null, treatmentCarbsImputed: null,
                          rapidRecovery: shape.rapidRecovery, isolated: shape.isolated, gapsNearEvent: shape.gapsNearEvent, readingsNearEvent: shape.readingsNearEvent, shapeFlagged: shape.shapeFlagged, readingsInEvent: e.readings.length,
-                         runs: e.runs.map((run, ri) => ({ ...runSummary(run), ...(refutedBuilt && refutedBuilt.perRun.has(ei + ':' + ri) ? { refuted: refutedBuilt.perRun.get(ei + ':' + ri) } : {}) })),
+                         runs: e.runs.map((run, ri) => { const rs = runSummary(run);
+                             return { ...rs, inSleepWindow: inSleepWindow(new Date(rs.nadirTime).getTime(), sfSleepWin), subFiftyFour: rs.nadirBg < 54,
+                                      ...(refutedBuilt && refutedBuilt.perRun.has(ei + ':' + ri) ? { refuted: refutedBuilt.perRun.get(ei + ':' + ri) } : {}) }; }),
                          overrideAtEvent: overrideAtTime(safetyOverride, new Date(e.time)),
                          autoISFAtEvent: autoISFAtTime(safetyAutoIsf, nightscoutData?.deviceStatus || [], sfTreatments, new Date(e.time)),   // DEF-269
                          podAgeHours: deviceAgeHoursAt(sfTreatments, 'pod', new Date(e.time).getTime()),
@@ -3595,6 +3621,23 @@
                          candidateBlocks: lowCandidateBlocks(new Date(e.time)),
                          ...(() => { if (!(e.bg < SLEEP_STATE_LOW_BG) || shape.shapeFlagged) return {}; const st = sleepStateAtLow(nightscoutData?.deviceStatus || [], new Date(e.time).getTime(), sfSleepWin); return st ? { sleepStateAtLow: st } : {}; })(),
                          ...(refutedBuilt && refutedBuilt.perEvent.has(ei) ? { refuted: refutedBuilt.perEvent.get(ei) } : {}) }; });
+            // DEF-306: the two sleep-window rule inputs (MW24-night revert; v2.4.1 undo) were joined by hand from runs, the
+            // SLEEP window and the REFUTED class, and the Nov 17 21:08 46 was missed. Listed and counted; the rules stay the review's.
+            const hhmmOf = (min) => String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
+            const sleepWindowRuns = [];
+            lows.forEach(lw => lw.runs.forEach((run, ri) => { if (!run.inSleepWindow) return;
+                sleepWindowRuns.push({ night: nightKeyOf(new Date(run.nadirTime).getTime()), eventTime: lw.time, runIndex: ri, nadirTime: run.nadirTime, nadirBg: run.nadirBg, readings: run.readings,
+                                       subFiftyFour: run.subFiftyFour, shapeFlagged: lw.shapeFlagged, refutedClass: run.refuted ? run.refuted.class : null, fs: run.refuted ? run.refuted.fs : null }); }));
+            const sleepWindowLowRuns = {
+                window: { start: hhmmOf(sfSleepWin.startMin), end: hhmmOf(sfSleepWin.endMin), source: sfSleepWin.source },
+                runs: sleepWindowRuns,
+                counts: { runs: sleepWindowRuns.length,
+                          sub54NotRefuted: sleepWindowRuns.filter(r => r.subFiftyFour && r.refutedClass !== 'refuted' && r.refutedClass !== 'downgraded').length,
+                          sub70NotShapeFlaggedNotRefuted: sleepWindowRuns.filter(r => !r.shapeFlagged && r.refutedClass !== 'refuted').length },
+                predicates: { sub54NotRefuted: 'runs with nadirBg < 54 whose REFUTED class is neither refuted nor downgraded (a downgraded run\'s fingerstick is 54–69: not under 54); confirmed and unmatched runs count' + (refutedUnavailable ? '; REFUTED history unavailable — no run is classed, so every sub-54 run counts' : ''),
+                              sub70NotShapeFlaggedNotRefuted: 'runs on an event that is not shape-flagged whose REFUTED class is not refuted (every run is under 70 by construction; a downgraded run is still under 70 and counts)' + (refutedUnavailable ? '; REFUTED history unavailable — no run is classed, so every run on an event that is not shape-flagged counts' : '') },
+                ...(refutedUnavailable ? { refutedUnavailable: true } : {}),
+                basis: 'every lowEvents run whose nadir falls in the sleep window (window.source; end exclusive), once each, in time order; night = the evening\'s local date (hours before 08:00 belong to the previous date); shapeFlagged is the run\'s event\'s; refutedClass and fs are the run\'s own REFUTED match, else null; counts are inputs to rules the review applies — the tool names no rule and reads no activity log (DEF-306)' };
             // hourlyLowMass's second figure: lowPct with the shape-flagged events' own readings removed
             // from the low count, over the same hourly denominator (calculateAGP's count); emitted on
             // every hour, equal or not (DEF-183 — silence must not read as agreement).
@@ -3665,6 +3708,7 @@
                      rule1JoinBasis: 'one row per parameterSpans entry; a low appears under a block when the join v7.2 §1 names puts it there. No exclusions are applied — voids, superseded regimes and fingerstick contradictions are the reviewer\'s, per event. Nothing reads this field (DEF-254).',
                      lowEventsWindow: { start: safetyWindow.start, end: safetyWindow.end, days: safetyWindow.days, basis: 'analysisWindow (DEF-258) — ' + safetyWindow.basis },
                      lowEventsCoverLowMass: { lowEventReadings, hourlyLowMassReadings, equal: lowEventReadings === hourlyLowMassReadings },
+                     sleepWindowLowRuns,
                      refuted: refutedUnavailable || refutedBuilt.out,
                      profileLookups: safetyProfileTally,
                      note: 'ingredients only — no forward-risk window is precomputed for any parameter; the reviewer applies the lag they will defend' };
@@ -3698,6 +3742,53 @@
             return { crLayoutAtFetch: (Array.isArray(currentCr) ? currentCr : []).map(b => ({ time: b.time, value: b.value })), crLayoutChanges: changes,
                      crLayoutBasis: CR_LAYOUT_BASIS, crLayoutUnreadableDocs: unreadable };
         };
+        // DEF-315: store.carbs_hr is computed by iAPS when it uploads the profile (NightscoutManager.uploadProfileAndSettings); read as a
+        // setting it is wrong, and it is not the carb floor (census D4).
+        const CARBS_HR_FORMULA = 'carbs_hr = Int(preferences.min5mCarbimpact * 12 / isf * cr), rounded to 0.1 before the Int; isf and cr are the first entries of the sensitivity and carb-ratio schedules';
+        const CARBS_HR_BASIS = 'derived by iAPS at profile upload: ' + CARBS_HR_FORMULA + ' — not a setting, and not the carb floor (the floor is the `Carb floor N g/hr` token in suggested.reason). DEF-315';
+        // DEF-305 (rescoped Dec 17): the nightly run is headless, so there is no page to type into. The tool prints every question Turn 1
+        // needs, keyed to the low runs and meals of the 24 h before the fetch; a rescue-only record is not asked as a meal (DEF-311).
+        const OWNER_LOW_ASKS = ['treatment', 'grams', 'hypoPreset', 'treatedBy', 'fsValue', 'fsTime', 'cgmNote'];
+        const OWNER_MEAL_ASKS = ['leadMin', 'entryMovedToEatingTime', 'note'];
+        const OWNER_QUESTION_TEXT = {
+            treatment: 'What treated it (tabs / juice / honey / food / other / none)?',
+            grams: 'How many grams?',
+            hypoPreset: 'Hypo Treatment started (none / Hypo Treatment / Hypo Treatment Plus)?',
+            treatedBy: 'Who treated it?',
+            fsValue: 'Fingerstick value, if one was taken?',
+            fsTime: 'What time was the fingerstick taken?',
+            cgmNote: 'Any reason to doubt the CGM (pressure / calibration / warm-up / other)?',
+            leadMin: 'How many minutes before eating was the bolus (negative if after)?',
+            entryMovedToEatingTime: 'Were the carbs moved to the eating time?',
+            note: 'Anything about this meal (composition, didn\'t finish)?',
+            standingApproval: 'Standing calendar approval tonight: yes or no?',
+            notes: 'Your read of the day, in a line or two?'
+        };
+        const buildOwnerQuestions = (lowEvents, mealPlans, fetchedAt) => {
+            const endMs = fetchedAt == null ? NaN : new Date(fetchedAt).getTime(), startMs = endMs - 24 * 3600000;
+            const inWindow = (iso) => { const t = new Date(iso).getTime(); return Number.isFinite(endMs) && Number.isFinite(t) && t >= startMs && t <= endMs; };
+            const hhmm = (iso) => { const d = new Date(iso); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+            const runs = [];
+            (Array.isArray(lowEvents) ? lowEvents : []).forEach(e => (e.runs || []).forEach((run, ri) => { if (inWindow(run.nadirTime)) runs.push({ e, run, ri }); }));
+            runs.sort((a, b) => new Date(a.run.nadirTime) - new Date(b.run.nadirTime));
+            const windowRecords = (mealPlans?.records || []).filter(r => inWindow(r.firstEntryTime));
+            const meals = windowRecords.filter(r => r.rescueOnly !== true).sort((a, b) => new Date(a.firstEntryTime) - new Date(b.firstEntryTime));
+            const items = runs.map((x, i) => ({ key: 'L' + (i + 1), kind: 'low', ref: { eventTime: x.e.time, runIndex: x.ri, nadirTime: x.run.nadirTime },
+                    label: hhmm(x.run.nadirTime) + ' low, nadir ' + x.run.nadirBg + ' (' + hhmm(x.run.startTime) + '–' + hhmm(x.run.endTime) + ', ' + x.run.readings + ' readings)', asks: OWNER_LOW_ASKS.slice() }))
+                .concat(meals.map((r, i) => ({ key: 'M' + (i + 1), kind: 'meal', ref: { firstEntryTime: r.firstEntryTime, governingEntryTime: r.governingEntryTime },
+                    label: hhmm(r.firstEntryTime) + ' meal, ' + r.gramsNonRescue + ' g (' + r.entries + ' entries)', asks: OWNER_MEAL_ASKS.slice() })))
+                .concat([{ key: 'G1', kind: 'standingApproval', ref: null, label: 'tonight', asks: ['standingApproval'] },
+                         { key: 'G2', kind: 'notes', ref: null, label: 'the day', asks: ['notes'] }]);
+            return { window: { start: Number.isFinite(endMs) ? new Date(startMs).toISOString() : null, end: Number.isFinite(endMs) ? new Date(endMs).toISOString() : null, basis: 'dataFetchedAt − 24 h' },
+                     items, questionText: { ...OWNER_QUESTION_TEXT },
+                     meta: { lows: runs.length, meals: meals.length, rescueOnlyRecordsSkipped: windowRecords.length - meals.length,
+                             basis: 'questions only; nothing here is an answer or a measurement. Rows come from safetyFacts.lowEvents runs and mealPlans records in the same export (DEF-305, rescoped Dec 17)' } };
+        };
+        const formatOwnerQuestionsMarkdown = (oq) => {
+            if (!oq || !Array.isArray(oq.items)) return '';
+            return '## Owner questions (Turn 1 asks these, by key)\n\n'
+                + oq.items.map(it => '- **' + it.key + '** ' + it.label + ': ' + (it.asks || []).map(a => oq.questionText?.[a] ?? a).join(' ')).join('\n') + '\n\n';
+        };
         const toMeasurementOnlyExport = (structured, ctx) => {
             if (!structured || typeof structured !== 'object') return structured;
             const { eventLedger, eventCensus, profileLookups, mealPlans } = buildEventLedger({ findings: ctx.findings, findingsBasis: ctx.findingsBasis, suppressed: ctx.suppressed, nightscoutData: ctx.nightscoutData, schedules: ctx.schedules, profileHistory: ctx.profileHistory || [], analysisWindowDays: ctx.analysisWindowDays });
@@ -3710,6 +3801,7 @@
                 profileBaseFromSchedules((d) => schedulesAt(ctx.profileHistory || [], ctx.schedules, d)));
             // profileLookups is the builder's own tally; it is reported once, in meta.profileHistory.
             const { profileLookups: _sfLookups, ...safetyFactsOut } = safetyFacts;
+            const ownerQuestions = buildOwnerQuestions(safetyFactsOut.lowEvents, mealPlans, ctx.nightscoutData?.fetchedAt ?? null);
             const meta = { ...(structured.meta || {}) };
             delete meta.pipelineCensus;
             // DEF-205: the one declared exception to "retained keys byte-identical" — the
@@ -3751,7 +3843,9 @@
             meta.rawCaptureTaken = ctx.rawCaptureTaken === true;
             meta.rawCaptureSource = ctx.rawCaptureTaken === true ? (ctx.rawCaptureSource ?? null) : null;   // DEF-256
             meta.rawCaptureError = ctx.rawCaptureError ?? null;
-            meta.profile = ctx.profileFacts || { dia: null, carbsHr: null, startDate: null, defaultProfile: null };   // DEF-257
+            const profileFacts = ctx.profileFacts || { dia: null, carbsHr: null, startDate: null, defaultProfile: null };   // DEF-257
+            meta.profile = {}; Object.keys(profileFacts).forEach(k => { meta.profile[k] = profileFacts[k]; if (k === 'carbsHr') meta.profile.carbsHrBasis = CARBS_HR_BASIS; });
+            if (!('carbsHrBasis' in meta.profile)) meta.profile.carbsHrBasis = CARBS_HR_BASIS;
             meta.deviceAges = buildDeviceAges(ctx.nightscoutData?.treatments, ctx.nightscoutData?.fetchedAt ?? null,
                                               pinnedAnalysisWindow(ctx.nightscoutData?.fetchedAt ?? null, ctx.analysisWindowDays).startMs);   // DEF-259
             meta.lagProvenance = ledgerLagProvenance();
@@ -3774,8 +3868,16 @@
                                 'safetyFacts.refuted (history rows dated after the fetch ignored) — DEF-286',
                                 'meta.deviceAges.pod.nextChange (hoursToDue, overdue) — DEF-292',
                                 'mealPlans (window, openAtFetch) — DEF-293',
-                                'meta.profileHistory.crLayoutChanges — DEF-297'],
-                notClockDependent: ['presetCatalog — a stored profile document; no clock is read (v4.2.5)', 'sleepModeObserved — the records\' own timestamps only; asOf marks a night still open at fetch (DEF-282)'],
+                                'meta.profileHistory.crLayoutChanges — DEF-297',
+                                'safetyFacts.sleepWindowLowRuns and lowEvents[].runs[] inSleepWindow / subFiftyFour — DEF-306',
+                                'mealPlans.records[].rescue, gramsNonRescue, rescueOnly (the mealPlans window) — DEF-311',
+                                'ownerQuestions (window, rows) — DEF-305',
+                                'constraintBinding (window, byHour, episodes) — DEF-314'],
+                notClockDependent: ['presetCatalog — a stored profile document; no clock is read (v4.2.5)', 'sleepModeObserved — the records\' own timestamps only; asOf marks a night still open at fetch (DEF-282)',
+                                    'sleepModeObserved.nights[].hypoEntries and hypoEntryBands — the records\' own timestamps only (DEF-310)',
+                                    'presetCatalog presets[].insulinEffect — a stored profile document; no clock is read (DEF-307)',
+                                    'sleepModeObserved.target and nights[].windowTarget — the records\' own timestamps only (DEF-312)',
+                                    'meta.profile.carbsHrBasis — a label on a stored profile value; no clock is read (DEF-315)'],
                 readsTheRenderClock: [
                     { field: 'meta.timestamp / meta.localTimestamp', why: 'when the Copy happened — that is what they mean' },
                     { field: 'meta.pageAgeHours', why: 'the gap between the fetch and the Copy (DEF-242); it exists to be non-zero' },
@@ -3797,9 +3899,9 @@
             Object.keys(structured).forEach(k => {
                 if (k === 'meta' || MEASUREMENT_ONLY_REMOVED_KEYS.includes(k)) return;
                 out[k] = structured[k];
-                if (k === 'signals') { out.eventLedger = eventLedger; out.mealPlans = mealPlans; out.safetyFacts = safetyFactsOut; out.overrideObserved = overrideObserved; }
+                if (k === 'signals') { out.eventLedger = eventLedger; out.mealPlans = mealPlans; out.ownerQuestions = ownerQuestions; out.safetyFacts = safetyFactsOut; out.overrideObserved = overrideObserved; }
             });
-            if (!('eventLedger' in out)) { out.eventLedger = eventLedger; out.mealPlans = mealPlans; out.safetyFacts = safetyFactsOut; out.overrideObserved = overrideObserved; }
+            if (!('eventLedger' in out)) { out.eventLedger = eventLedger; out.mealPlans = mealPlans; out.ownerQuestions = ownerQuestions; out.safetyFacts = safetyFactsOut; out.overrideObserved = overrideObserved; }
             if (out.summary && typeof out.summary === 'object' && 'watchListCount' in out.summary) {
                 const s = { ...out.summary }; delete s.watchListCount; out.summary = s;
             }
@@ -4288,6 +4390,7 @@
         // source, never a verdict on whether a preset is safe.
         const PRESET_CATALOG_BASIS = 'presets as the phone uploaded them; target ≤ 6 = none; duration 0 or indefinite = null; flags are declared rules with their source, not verdicts';
         const PRESET_BOOLEAN_KEYS = ['indefininite', 'endWIthNewCarbs', 'glucoseOverrideThresholdActive', 'glucoseOverrideThresholdActiveDown', 'advancedSettings', 'overrideMaxIOB', 'smbIsOff', 'smbAlwaysOff', 'overrideAutoISF'];
+        const PRESET_INSULIN_EFFECT_BASIS = 'percent < 100 = less insulin, > 100 = more; a lever moves only if its switch is on (isfAndCr: isf and cr); target and SMB are separate (DEF-307)';
         const buildPresetCatalog = (profiles, overrideObserved) => {
             const docMs = (d) => { const v = Date.parse(d?.startDate ?? d?.created_at ?? ''); return Number.isFinite(v) ? v : null; };
             const docs = (Array.isArray(profiles) ? profiles : []).filter(d => d && typeof d === 'object').map(d => ({ d, ms: docMs(d) })).filter(x => x.ms !== null).sort((a, b) => b.ms - a.ms);
@@ -4319,6 +4422,10 @@
                     smb: { off: p.smbIsOff === true, alwaysOffWindow: p.smbAlwaysOff === true ? [num(p.start), num(p.end)] : null, smbMinutes: num(p.smbMinutes), uamMinutes: num(p.uamMinutes) },
                     switches: { isfAndCr: p.isndAndCr ?? null, isf: p.isf ?? null, cr: p.cr ?? null, basal: p.basal ?? null },
                     ownAutoISF: p.overrideAutoISF === true };
+                const pct = out.percent, dir = pct === null ? null : pct < 100 ? 'less' : pct > 100 ? 'more' : 'unchanged';
+                const lever = (...sw) => sw.every(v => v === null) ? null : sw.some(v => v === true) ? dir : 'unchanged';
+                out.insulinEffect = { isf: lever(out.switches.isfAndCr, out.switches.isf), cr: lever(out.switches.isfAndCr, out.switches.cr), basal: lever(out.switches.basal) };
+                out.insulinEffectBasis = PRESET_INSULIN_EFFECT_BASIS;
                 if (out.ownAutoISF) out.autoISF = p.autoISF ?? null;
                 return out;
             });
@@ -4362,6 +4469,7 @@
         const SLEEP_TOKEN_STATE_KEYS = ['mode', 'g'];
         const SLEEP_NIGHT_HOURS = [18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6, 7];
         const SLEEP_STATE_LOW_BG = 70;   // DEF-283: an in-window low for the revert trigger is < 70 mg/dL and not shape-flagged
+        const SLEEP_BASE_BG_MEANING = 'BASE_BG: in the sleep window, base mode raises the target when BG is at or below this value (raise × taper). A BG threshold, not a target.';
         const parseSleepModeReason = (reason) => {
             const out = { mode: null, tier: null, status: null, targetWas: null, targetNow: null, loopTarget: null, basalWas: null, basalNow: null, basalFactor: null, mwVersion: null, settingsToken: null, sleepState: null, s: null, w: null, fallAge: null };
             if (typeof reason !== 'string' || !reason) return out;
@@ -4424,10 +4532,13 @@
                      : { startMin: 21 * 60, endMin: 3 * 60, source: 'v2.3 fixed window 21:00–03:00 (no SLEEP[] win)' };
         };
         const inSleepWindow = (ms, win) => { const d = new Date(ms), m = d.getHours() * 60 + d.getMinutes(); return win.startMin <= win.endMin ? (m >= win.startMin && m < win.endMin) : (m >= win.startMin || m < win.endMin); };
+        // The night a timestamp belongs to: the evening's local date; hours before 08:00 belong to the previous date; 08:00–18:00 is no night.
+        const nightKeyOf = (t) => { const d = new Date(t), h = d.getHours(); if (h >= 8 && h < 18) return null; if (h < 8) d.setDate(d.getDate() - 1); return getLocalDateString(d); };
         const buildSleepModeObserved = (deviceStatus, { asOf = null } = {}) => {
             const dd = dedupDeviceStatus(deviceStatus);
             const iso = (ms) => new Date(ms).toISOString();
-            const recs = dd.records.map(d => { const t = new Date(d?.created_at || 0).getTime(); return Number.isFinite(t) && t > 0 ? { t, ...parseSleepModeReason(d?.openaps?.suggested?.reason), ...tempAtRecord(d) } : null; })
+            const finiteOrNull = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : null;
+            const recs = dd.records.map(d => { const t = new Date(d?.created_at || 0).getTime(); return Number.isFinite(t) && t > 0 ? { t, ...parseSleepModeReason(d?.openaps?.suggested?.reason), ...tempAtRecord(d), bg: finiteOrNull(d?.openaps?.suggested?.bg), netIob: finiteOrNull(extractIOB(d)) } : null; })
                 .filter(Boolean).sort((a, b) => a.t - b.t);
             const win = sleepWindowOf(recs.map(r => r.settingsToken));
             // DEF-283: the v2.4 watch measures — over a set of loops (a night's window loops, or an hour's)
@@ -4443,7 +4554,9 @@
             const share = (n, d) => d ? Math.round(n / d * 1000) / 1000 : null;
             const tierCounts = (rs) => { const c = {}; rs.filter(r => r.mode === 'hypo').forEach(r => { const k = r.tier || 'unknown'; c[k] = (c[k] || 0) + 1; }); return c; };
             const targetOf = (r) => r.targetNow !== null ? r.targetNow : r.loopTarget;
-            const nightKeyOf = (t) => { const d = new Date(t), h = d.getHours(); if (h >= 8 && h < 18) return null; if (h < 8) d.setDate(d.getDate() - 1); return getLocalDateString(d); };
+            const windowTargetOf = (loops) => { const tl = loops.filter(r => targetOf(r) !== null), vals = tl.map(targetOf), wasNow = tl.filter(r => r.targetNow !== null).length;
+                return { loops: tl.length, min: tl.length ? Math.min(...vals) : null, median: median(vals), max: tl.length ? Math.max(...vals) : null,
+                         source: !tl.length ? null : wasNow === tl.length ? 'target_was_now' : wasNow === 0 ? 'loop_target' : 'mixed' }; };
             const byNight = new Map();
             recs.forEach(r => { const k = nightKeyOf(r.t); if (k === null) return; (byNight.get(k) || byNight.set(k, []).get(k)).push(r); });
             const asOfMs = asOf ? new Date(asOf).getTime() : null;
@@ -4457,12 +4570,21 @@
                     if (a.mode === 'hypo' && b.mode !== 'hypo' && ta !== null && tb !== null && ta - tb >= 30) { hardReleases++; srcs.add(a.targetNow !== null && b.targetNow !== null ? 'target_was_now' : 'loop_target'); } }
                 const end = new Date(date + 'T08:00:00'); end.setDate(end.getDate() + 1);
                 const wl = rs.filter(r => inSleepWindow(r.t, win));
+                // DEF-310: an entry is a readable hypo record whose previous readable record that night is not hypo; unreadable records neither start nor end one
+                const hypoEntries = [];
+                rd.forEach((r, i) => { if (r.mode !== 'hypo') return;
+                    if (i > 0 && rd[i - 1].mode === 'hypo') { hypoEntries[hypoEntries.length - 1].loops++; return; }
+                    hypoEntries.push({ time: iso(r.t), bg: r.bg, d15: r.sleepState ? finiteOrNull(r.sleepState.d15) : null, netIob: r.netIob, s: r.s, tier: r.tier, mwVersion: r.mwVersion, loops: 1, _i: i }); });
+                hypoEntries.forEach(e => { const next = rd.slice(e._i + e.loops).find(r => r.mode !== 'hypo') || null;
+                    e.durationMin = next ? Math.round((next.t - rd[e._i].t) / 60000) : null; if (!next) e.openAtEnd = true; delete e._i; });
+                const hypoEntryBands = { le110: hypoEntries.filter(e => e.bg !== null && e.bg <= 110).length, b111to120: hypoEntries.filter(e => e.bg !== null && e.bg > 110 && e.bg <= 120).length,
+                                         gt120: hypoEntries.filter(e => e.bg !== null && e.bg > 120).length, unknownBg: hypoEntries.filter(e => e.bg === null).length };
                 return { night: date, records: rs.length, readable: rd.length, onShare: share(on.length, rd.length), hypoShare: share(hy.length, rd.length), hypoTierCounts: tierCounts(rd),
                          firstOn: on.length ? iso(on[0].t) : null, lastOff, flips, hardReleases,
                          hardReleaseTargetSource: srcs.size === 0 ? null : srcs.size === 1 ? [...srcs][0] : 'mixed',
                          mwVersions: [...new Set(rs.map(r => r.mwVersion).filter(Boolean))],
                          ...(asOfMs !== null && asOfMs < end.getTime() ? { openAtFetch: true } : {}),
-                         windowLoops: wl.length, ...watch(wl) };
+                         windowLoops: wl.length, ...watch(wl), hypoEntries, hypoEntryBands, windowTarget: windowTargetOf(wl) };
             });
             const byHour = SLEEP_NIGHT_HOURS.map(h => {
                 const rs = recs.filter(r => nightKeyOf(r.t) !== null && new Date(r.t).getHours() === h), rd = rs.filter(r => r.mode !== null);
@@ -4485,7 +4607,17 @@
                              distinct: [...distinct.values()], distinctBasis: 'tokens compared without the per-loop state keys ' + SLEEP_TOKEN_STATE_KEYS.join(', ') };
             }
             const targetSources = { targetWasNow: recs.filter(r => r.targetNow !== null).length, loopTargetOnly: recs.filter(r => r.targetNow === null && r.loopTarget !== null).length };
-            return { nights, byHour, settings,
+            // DEF-312: `base` in the SLEEP[] token is BASE_BG, a BG threshold; a session read it as the overnight target three times.
+            // The effective target the loop printed is declared beside it.
+            const lastTargeted = recs.slice().reverse().find(r => targetOf(r) !== null) || null;
+            const latestBase = settings.latest ? settings.latest.base : undefined;
+            const baseBgValue = (typeof latestBase === 'string' && latestBase.trim() !== '' && Number.isFinite(Number(latestBase))) ? Number(latestBase) : null;
+            const target = {
+                latest: lastTargeted ? { at: iso(lastTargeted.t), targetWas: lastTargeted.targetWas, targetNow: lastTargeted.targetNow, loopTarget: lastTargeted.loopTarget, effective: targetOf(lastTargeted),
+                                         mode: lastTargeted.mode, source: lastTargeted.targetNow !== null ? 'target_was_now' : 'loop_target' } : null,
+                baseBg: { value: baseBgValue, meaning: SLEEP_BASE_BG_MEANING, source: withTok.length ? 'SLEEP[] base=' : null },
+                basis: 'effective = targetNow from Target was/now (middleware v2.2+), else the loop\'s printed Target; BASE_BG is a threshold, declared beside it so neither is read as the other' };
+            return { nights, byHour, settings, target,
                      meta: { windowLocal: '18:00–08:00 nightly', recordsParsed: recs.length, readable: recs.filter(r => r.mode !== null).length,
                              unrecognisedStatus: recs.filter(r => r.mode === null && r.status !== null).length, deviceStatusDuplicatesDropped: dd.dropped,
                              mwVersions: [...new Set(recs.map(r => r.mwVersion).filter(Boolean))], targetSources,
@@ -4493,6 +4625,7 @@
                              basalRequirementJoin: 'sleep mode read at the basal delivery hour (reading time − basalEffectLagH); see signals.basalRequirement.sleepModeBasis',
                              sleepWindow: win.source, stateTokenRecords: recs.filter(r => r.sleepState !== null).length,
                              tempSources: { enacted: recs.filter(r => r.deliveredSource === 'enacted').length, runningTemp: recs.filter(r => r.deliveredSource === 'running_temp').length, none: recs.filter(r => r.deliveredSource === null).length },
+                             hypoEntriesBasis: 'nights[].hypoEntries: one per run of consecutive readable hypo-mode records (an unreadable record neither starts nor ends one); bg from openaps.suggested.bg and netIob from the entry record; d15, s, tier and mwVersion as that record prints them (na → null); durationMin = minutes from the entry to the first readable non-hypo record of the night, null with openAtEnd when the night ends in hypo; hypoEntryBands count the entry bg (≤ 110, 111–120, > 120, unknown); declared only (DEF-310)',
                              watchBasis: 'nights: the window loops (meta.sleepWindow); byHour: the hour\'s loops. medianS / shareSge075 over loops with a readable s; hypoZeroTempShare = zero-temp ÷ hypo loops with a readable delivered temp (enacted this loop, else the temp still running from iob.lastTemp), hypoLoopsNoTempRate counted; hypoZeroTempShareEnactedOnly reads openaps.enacted.rate only; smbOffShare over loops whose SLEEPSTATE prints smb',
                              basis: SLEEP_MODE_BASIS } };
         };
@@ -4668,6 +4801,94 @@
                                    firstParsedAt: withRatio.length ? new Date(withRatio[0].ms).toISOString() : null,
                                    lastParsedAt: withRatio.length ? new Date(withRatio[withRatio.length - 1].ms).toISOString() : null,
                                    parseFailures: failures, basis: AUTOISF_BASIS } };
+        };
+        // DEF-314 (census D2, redesigned; G1 cleared Dec 18): the loop's own limits bind at meal peaks and the review cannot see them, so a
+        // high where the loop was held back can be read as a weak CR or ISF. The middleware and overrides also cut insulin with no oref
+        // marker, and autoISF and overrides above 100 % add it. Both directions declared, per loop; nothing is suppressed or scored.
+        // `Max IOB N` and `AISF[… iobT=…]` are settings echoes on every reason and are not markers.
+        const CONSTRAINT_BINDING_BASIS = 'per loop (dedupDeviceStatus; record clock autoIsfRecordMs) in the pinned analysis window; limits = the loop delivered or could deliver less than it asked; amplifies = more than the base setting; declared, never a verdict on whether a setting is right; no gate reads it (DEF-314)';
+        const CONSTRAINT_OVERRIDE_KEYS = ['overrideSmbsOff', 'overrideBelow100', 'overrideAbove100'];
+        const CONSTRAINT_CAP_KEYS = ['basalCap', 'smbCap'];
+        const constraintNum = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : null; };
+        const CONSTRAINT_MARKERS = [
+            { key: 'iobThreshold', direction: 'limits', source: 'oref', rule: 'reason matches /SMBs disabled \\(threshold\\)/; value: suggested.IOB',
+              test: (c) => { const m = c.reason.match(/SMBs disabled \(threshold\)/); return m ? { m } : null; } },
+            { key: 'basalCap', direction: 'limits', source: 'oref', rule: 'reason matches /adj\\. req\\. rate: ([\\d.]+) to maxSafeBasal: ([\\d.]+)/ → requested, cap',
+              test: (c) => { const m = c.reason.match(/adj\. req\. rate: ([\d.]+) to maxSafeBasal: ([\d.]+)/); return m ? { m, requested: constraintNum(m[1]), cap: constraintNum(m[2]) } : null; } },
+            { key: 'smbCap', direction: 'limits', source: 'oref', rule: 'reason matches /; maxBolus ([\\d.]+)/ → cap',
+              test: (c) => { const m = c.reason.match(/; maxBolus ([\d.]+)/); return m ? { m, cap: constraintNum(m[1]) } : null; } },
+            { key: 'maxDelta', direction: 'limits', source: 'oref', rule: 'reason matches /maxDelta ([\\d.]+) > ([\\d.]+)% of BG ([\\d.]+): SMB disabled/',
+              test: (c) => { const m = c.reason.match(/maxDelta ([\d.]+) > ([\d.]+)% of BG ([\d.]+): SMB disabled/); return m ? { m } : null; } },
+            { key: 'smbPacing', direction: 'limits', source: 'oref', rule: 'reason matches /Waiting [^.;]* to microbolus again/',
+              test: (c) => { const m = c.reason.match(/Waiting [^.;]* to microbolus again/); return m ? { m } : null; } },
+            { key: 'autoIsfClampMax', direction: 'limits', source: 'oref', rule: 'reason matches /limited by autoISF_max/ (autoISF asked for more and was held)',
+              test: (c) => { const m = c.reason.match(/limited by autoISF_max/); return m ? { m } : null; } },
+            { key: 'sleepHypo', direction: 'limits', source: 'middleware', rule: 'parseSleepModeReason(reason).mode === \'hypo\'',
+              test: (c) => c.sleep.mode === 'hypo' ? {} : null },
+            { key: 'overrideSmbsOff', direction: 'limits', source: 'override', rule: 'parseOverrideReason(reason): active === true && smbsOff === true',
+              test: (c) => (c.override.active === true && c.override.smbsOff === true) ? { percent: c.override.percent } : null },
+            { key: 'overrideBelow100', direction: 'limits', source: 'override', rule: 'parseOverrideReason(reason): active === true && percent != null && percent < 100',
+              test: (c) => (c.override.active === true && c.override.percent != null && Number.isFinite(c.override.percent) && c.override.percent < 100) ? { percent: c.override.percent } : null },
+            { key: 'autoIsfAbove1', direction: 'amplifies', source: 'autoISF', rule: 'parseAutoIsfReason(reason).ratio != null && ratio > 1',
+              test: (c) => (c.autoIsf.ratio != null && Number.isFinite(c.autoIsf.ratio) && c.autoIsf.ratio > 1) ? { ratio: c.autoIsf.ratio } : null },
+            { key: 'autoIsfClampMin', direction: 'amplifies', source: 'oref', rule: 'reason matches /limited by autoISF_min/ (autoISF asked for less and was held up)',
+              test: (c) => { const m = c.reason.match(/limited by autoISF_min/); return m ? { m } : null; } },
+            { key: 'overrideAbove100', direction: 'amplifies', source: 'override', rule: 'parseOverrideReason(reason): active === true && percent != null && percent > 100',
+              test: (c) => (c.override.active === true && c.override.percent != null && Number.isFinite(c.override.percent) && c.override.percent > 100) ? { percent: c.override.percent } : null }
+        ];
+        const CONSTRAINT_EPISODE_GAP_MS = 10 * 60000;
+        // autoISF is above 1 on about half of all loops (986 of 1,976 on Dec 18): its episodes were most of the field's bytes and say nothing byHour does not.
+        const CONSTRAINT_EPISODES_OMITTED = { autoIsfAbove1: 'above 1 on about half of all loops; byHour loops and ratioMax carry it' };
+        const buildConstraintBinding = (nightscoutData, { asOf = null, analysisWindowDays = null } = {}) => {
+            const dd = dedupDeviceStatus(nightscoutData?.deviceStatus);
+            const win = pinnedAnalysisWindow(asOf, analysisWindowDays,
+                (nightscoutData?.glucose || []).reduce((m, r) => (r && r.dateString ? Math.max(m, new Date(r.dateString).getTime()) : m), -Infinity));
+            const finite = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : null;
+            const minOf = (xs) => { const v = xs.filter(x => x !== null); return v.length ? Math.min(...v) : null; };
+            const maxOf = (xs) => { const v = xs.filter(x => x !== null); return v.length ? Math.max(...v) : null; };
+            let recordsWithoutReason = 0;
+            const loops = [];
+            dd.records.forEach(d => {
+                const ms = autoIsfRecordMs(d); if (!Number.isFinite(ms) || ms < win.startMs || ms > win.endMs) return;
+                const reason = d?.openaps?.suggested?.reason, readable = typeof reason === 'string' && reason !== '';
+                if (!readable) recordsWithoutReason++;
+                const hits = {};
+                if (readable) { const c = { reason, sleep: parseSleepModeReason(reason), override: parseOverrideReason(reason), autoIsf: parseAutoIsfReason(reason) };
+                    CONSTRAINT_MARKERS.forEach(mk => { const h = mk.test(c); if (h) hits[mk.key] = h; }); }
+                loops.push({ ms, hour: new Date(ms).getHours(), iob: finite(d?.openaps?.suggested?.IOB), bg: finite(d?.openaps?.suggested?.bg), reason: readable ? reason : null, hits });
+            });
+            loops.sort((a, b) => a.ms - b.ms);
+            const rangesOf = (key, ls) => {
+                const out = { iobMin: minOf(ls.map(l => l.iob)), iobMax: maxOf(ls.map(l => l.iob)), bgMin: minOf(ls.map(l => l.bg)), bgMax: maxOf(ls.map(l => l.bg)) };
+                if (CONSTRAINT_CAP_KEYS.includes(key)) { out.capMin = minOf(ls.map(l => l.hits[key].cap ?? null)); out.capMax = maxOf(ls.map(l => l.hits[key].cap ?? null)); }
+                if (key === 'basalCap') out.requestedMax = maxOf(ls.map(l => l.hits[key].requested ?? null));
+                if (key === 'autoIsfAbove1') out.ratioMax = maxOf(ls.map(l => l.hits[key].ratio ?? null));
+                if (CONSTRAINT_OVERRIDE_KEYS.includes(key)) { out.percentMin = minOf(ls.map(l => l.hits[key].percent ?? null)); out.percentMax = maxOf(ls.map(l => l.hits[key].percent ?? null)); }
+                return out;
+            };
+            const byHour = Array.from({ length: 24 }, (_, hour) => {
+                const hl = loops.filter(l => l.hour === hour), row = { hour, loops: hl.length, limits: {}, amplifiers: {} };
+                CONSTRAINT_MARKERS.forEach(mk => { const ls = hl.filter(l => l.hits[mk.key]);
+                    row[mk.direction === 'limits' ? 'limits' : 'amplifiers'][mk.key] = ls.length ? { loops: ls.length, ...rangesOf(mk.key, ls) } : { loops: 0 }; });
+                return row;
+            });
+            const episodes = [];
+            CONSTRAINT_MARKERS.filter(mk => !(mk.key in CONSTRAINT_EPISODES_OMITTED)).forEach(mk => { let cur = null;
+                loops.filter(l => l.hits[mk.key]).forEach(l => {
+                    if (cur && l.ms - cur[cur.length - 1].ms <= CONSTRAINT_EPISODE_GAP_MS) { cur.push(l); return; }
+                    cur = [l]; episodes.push({ key: mk.key, direction: mk.direction, ls: cur }); }); });
+            const episodeOut = episodes.map(e => { const r = rangesOf(e.key, e.ls);
+                return { marker: e.key, direction: e.direction, start: new Date(e.ls[0].ms).toISOString(), end: new Date(e.ls[e.ls.length - 1].ms).toISOString(), loops: e.ls.length,
+                         bgMin: r.bgMin, bgMax: r.bgMax, iobMin: r.iobMin, iobMax: r.iobMax, capMin: r.capMin ?? null, capMax: r.capMax ?? null }; })
+                .sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.marker < b.marker ? -1 : a.marker > b.marker ? 1 : 0);
+            const examples = {};
+            CONSTRAINT_MARKERS.forEach(mk => { const first = loops.find(l => l.hits[mk.key]); if (!first) return;
+                const m = first.hits[mk.key].m; let excerpt = null;
+                if (mk.source === 'oref' && m) { const from = Math.max(0, Math.round(m.index + m[0].length / 2) - 80); excerpt = first.reason.slice(from, from + 160); }
+                examples[mk.key] = { time: new Date(first.ms).toISOString(), bg: first.bg, iob: first.iob, excerpt }; });
+            return { byHour, episodes: episodeOut, examples,
+                     meta: { window: { start: win.start, end: win.end }, loopsInWindow: loops.length, duplicateCyclesDropped: dd.dropped, recordsWithoutReason, episodesOmitted: { ...CONSTRAINT_EPISODES_OMITTED },
+                             markerRules: Object.fromEntries(CONSTRAINT_MARKERS.map(mk => [mk.key, mk.direction + ' — ' + mk.rule])), basis: CONSTRAINT_BINDING_BASIS } };
         };
         const AUTOISF_AT_EVENT_BASIS = 'per dose: the devicestatus record that issued an SMB carries that SMB (`Microbolusing xU` within ' + (AUTOISF_SMB_MATCH_MS / 60000) + ' min, units within ' + AUTOISF_SMB_UNITS_TOL + ') → exact; a manual bolus gets the loop state at its timestamp (before-record) → loop_state_only (the bolus calculator\'s ISF is not in the feed); no record within the before-lookup window → unavailable; duraMinutesInWindow = ' + AUTOISF_RECORD_MIN + ' min × records in the window with dura > 1 (asserted cycle length); correctionAuthority is unchanged and stays on the profile ISF (DEF-269)';
         const autoISFAtTime = (observed, deviceStatus, treatments, dateLike) => {
@@ -5172,6 +5393,7 @@
                 + '- Dropped: as signal ' + (c.droppedAsSignal ?? '?') + ' → ' + droppedByType
                 + '; structural ' + (c.droppedAsStructural ?? '?') + '; deduplicated ' + (c.dedupedDuplicates ?? '?') + '\n'
                 + '- Body state logged: ' + (m.bodyStateLogged ?? 'unknown') + ' (a fact; not applied as a filter to anything above)\n\n'
+                + formatOwnerQuestionsMarkdown(exp?.ownerQuestions)
                 + formatDecisionLogMarkdown(exp?.decisionLog) + '---\n\n';
         };
         // [MEASUREMENT-ONLY-END]
@@ -13859,7 +14081,7 @@
                 if (primaryBundlesCheck.length === 0 && !hasUrgent && basalRatioOk && tirOk && veryLowOk && !hasSignificantSignals && !hasDivergences) {
                     return atExportBoundary({
                         meta: {
-                            version: '4.2.11',
+                            version: '4.4.0',
                             timestamp: new Date().toISOString(),
                             localTimestamp: new Date().toLocaleString(),
                             analysisWindow: config.basalSignalWindow || 7,
@@ -13965,6 +14187,8 @@
                         presetCatalog: Array.isArray(analysisResults?.nightscoutData?.profiles) ? buildPresetCatalog(analysisResults.nightscoutData.profiles, buildOverrideObserved(analysisResults.nightscoutData)) : UNAVAILABLE('presetCatalog'),
                         // DEF-282 (v4.2.6): the middleware's sleep mode, night by night. Both emitters.
                         sleepModeObserved: (Array.isArray(analysisResults?.nightscoutData?.deviceStatus) && analysisResults.nightscoutData.deviceStatus.length) ? buildSleepModeObserved(analysisResults.nightscoutData.deviceStatus, { asOf: analysisResults.nightscoutData.fetchedAt ?? null }) : UNAVAILABLE('sleepModeObserved'),
+                        // DEF-314: the loop's binding limits and amplifiers, per hour and per episode. Both emitters.
+                        constraintBinding: (Array.isArray(analysisResults?.nightscoutData?.deviceStatus) && analysisResults.nightscoutData.deviceStatus.length) ? buildConstraintBinding(analysisResults.nightscoutData, { asOf: analysisResults.nightscoutData.fetchedAt, analysisWindowDays: config.basalSignalWindow || 7 }) : UNAVAILABLE('constraintBinding'),
                         appliedBasalDelta: hMeta.historyAvailable ? computeAppliedBasalDelta(cachedHistory, schedules?.basal, analysisResults?.nightscoutData?.fetchedAt ?? null) : UNAVAILABLE('appliedBasalDelta'),
                         currentIOB: currentIOBDiagnostic(analysisResults?.nightscoutData?.deviceStatus, ledgerParseTime(analysisResults?.nightscoutData?.fetchedAt) || new Date())
                     });
@@ -14388,7 +14612,7 @@
                 // Assemble structured export
                 const structured = {
                     meta: {
-                        version: '4.2.11',
+                        version: '4.4.0',
                         timestamp: new Date().toISOString(),
                         localTimestamp: new Date().toLocaleString(),
                         analysisWindow: config?.analysisWindow || 7,
@@ -14559,6 +14783,8 @@
                     presetCatalog: Array.isArray(analysisResults?.nightscoutData?.profiles) ? buildPresetCatalog(analysisResults.nightscoutData.profiles, buildOverrideObserved(analysisResults.nightscoutData)) : UNAVAILABLE('presetCatalog'),
                     // DEF-282 (v4.2.6): the middleware's sleep mode, night by night. Both emitters.
                     sleepModeObserved: (Array.isArray(analysisResults?.nightscoutData?.deviceStatus) && analysisResults.nightscoutData.deviceStatus.length) ? buildSleepModeObserved(analysisResults.nightscoutData.deviceStatus, { asOf: analysisResults.nightscoutData.fetchedAt ?? null }) : UNAVAILABLE('sleepModeObserved'),
+                    // DEF-314: the loop's binding limits and amplifiers, per hour and per episode. Both emitters.
+                    constraintBinding: (Array.isArray(analysisResults?.nightscoutData?.deviceStatus) && analysisResults.nightscoutData.deviceStatus.length) ? buildConstraintBinding(analysisResults.nightscoutData, { asOf: analysisResults.nightscoutData.fetchedAt, analysisWindowDays: config.basalSignalWindow || 7 }) : UNAVAILABLE('constraintBinding'),
                     appliedBasalDelta: hMeta.historyAvailable ? computeAppliedBasalDelta(cachedHistory, schedules?.basal, analysisResults?.nightscoutData?.fetchedAt ?? null) : UNAVAILABLE('appliedBasalDelta'),
                     // v3.5.91: run-time IOB vs the pill — verification aid, no consumer
                     currentIOB: currentIOBDiagnostic(analysisResults?.nightscoutData?.deviceStatus, ledgerParseTime(analysisResults?.nightscoutData?.fetchedAt) || new Date()),
@@ -19918,7 +20144,7 @@
                                     <h1 className="text-2xl font-bold text-white mb-1">
                                         Daily Insulin Settings Review
                                     </h1>
-                                    <p className="text-gray-400 text-sm">v4.2.11 — low runs; REFUTED lines net per run (DEF-298) · unplaced meal-plan events declared (DEF-295) · CR layout changes (DEF-297)</p>
+                                    <p className="text-gray-400 text-sm">v4.4.0 — package: sleep-window low runs, hypo-mode entries, preset direction, null-sgv guard (DEF-306, 310, 307, 304) · sleep target beside BASE_BG (DEF-312) · rescue carbs declared (DEF-311) · carbs_hr labelled derived (DEF-315) · owner questions (DEF-305) · constraintBinding (DEF-314) · headless run_export.js (DEF-316)</p>
                                     {/* [DS-FETCH-SCREEN-START] DEF-273 (v4.2.1): the devicestatus fetch, chunk by chunk, where the owner can see it. */}
                                     {analysisResults?.nightscoutData?.deviceStatusFetch && (
                                         <p className="text-gray-500 text-xs mt-1">
