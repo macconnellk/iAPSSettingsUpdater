@@ -8,12 +8,17 @@
 //   TZ=America/New_York NS_TOKEN=… node run_export.js --html index.html --out <dir> [--base-url <url>] [--log=off|on]
 //   TZ=America/New_York node run_export.js --html index.html --out <dir> --token-file <path>
 //   TZ=America/New_York node run_export.js --html index.html --out <dir> --raw <raw_fetch.json>     offline replay, no token
+//   node run_export.js --save-log --html index.html --file <entry file> --out <dir> (--date YYYY-MM-DD | --export <export.json>) [--dry-run]
 //
 // Writes copy.md, export.json, raw_fetch.json and run_report.json. On any failure it exits 1, writes run_report.json with
 // ok: false and writes NO copy.md: a partial Copy is never written. The token is never printed, logged or written.
 // Exit 0 is reached only through finish(0): a request that never completes ends in a timeout or the drained-loop failure,
 // never in a silent exit (DEF-320).
 // raw_fetch.json holds health data: it stays in the task's sandbox and is never committed.
+//
+// --save-log (DEF-322) saves a decision-log entry to the sheet row of an explicit date. It loads no build and reads no token.
+// It writes save_log_report.json and decision_log_previous.txt (the cell's text before the save), and exits 0 only when the
+// row, read back, holds the entry — or already held it, or on --dry-run.
 'use strict';
 const fs = require('fs'), path = require('path'), vm = require('vm'), { spawnSync } = require('child_process');
 
@@ -28,11 +33,45 @@ const REQUEST_TIMEOUT_MS = 90000, SETTLE_MS = 30000, RUN_TIMEOUT_MS = 600000;
 // drop milliseconds) is the write. The tolerance is not a timezone allowance; an offset shows up as closestTimestamp.
 const READBACK_ATTEMPTS = 3, READBACK_GAP_MS = 5000, READBACK_TOLERANCE_MS = 1000;
 const DRAINED_ERROR = 'the event loop drained before the export finished (a request never completed)';
+// DEF-322. The tool page's save sends the date of the click, so after midnight it writes the next day's row, and the Log Script
+// appends that row if it is not there. The save mode takes the date as an argument or from the session's export, writes only
+// to a row it has read, and believes the sheet, never the reply. A day is a day in New York, whatever the process TZ.
+const SAVE_LOG_MAX_CHARS = 50000, SAVE_LOG_MAX_DAYS_BACK = 58, SAVE_LOG_MIN_READ_DAYS = 3, SAVE_LOG_MAX_READ_DAYS = 60;
+const SAVE_LOG_FILES = { report: 'save_log_report.json', previous: 'decision_log_previous.txt' };
+const SAVE_LOG_DRAINED_ERROR = 'the event loop drained before the save finished (a request never completed)';
+const LOG_SCRIPT_URL_IN_BUILD = /localStorage\.getItem\('googleSheetsWebAppUrl'\)\s*\|\|\s*'(https:\/\/script\.google\.com\/macros\/s\/[^']+\/exec)'/g;
+const NY_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+const nyDateOf = (ms) => { const p = Object.fromEntries(NY_DATE.formatToParts(new Date(ms)).map(x => [x.type, x.value])); return p.year + '-' + p.month + '-' + p.day; };
+const utcDayOf = (ymd) => { const [y, m, d] = ymd.split('-').map(Number); return Date.UTC(y, m - 1, d); };
+const isCalendarDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(utcDayOf(s)).toISOString().slice(0, 10) === s;
+const entryText = (v) => String(v ?? '').replace(/\r\n/g, '\n').trim();
 const span = (ms) => (ms >= 60000 ? (ms / 60000) + ' min' : ms >= 1000 ? (ms / 1000) + ' s' : ms + ' ms');
 // Node's fetch uses HTTPS_PROXY only when NODE_USE_ENV_PROXY=1. 'reexec': the CLI restarted itself with it; 'env': the caller set it.
 const proxySet = (env) => !!(env && (env.HTTPS_PROXY || env.https_proxy));
 const proxyMode = (env) => (!proxySet(env) || env.NODE_USE_ENV_PROXY !== '1') ? 'none' : env.RUN_EXPORT_REEXEC === '1' ? 'reexec' : 'env';
 const needsProxyReexec = (env) => proxySet(env) && env.NODE_USE_ENV_PROXY !== '1' && !env.RUN_EXPORT_REEXEC;
+
+// A request whose caller set no signal gets one, and fails by name when it fires even if the transport ignores the signal.
+const withRequestTimeout = (source, ms, redact, onTimeout) => (url, init) => {
+    if (init && init.signal) return source(url, init);
+    const signal = AbortSignal.timeout(ms);
+    const named = () => new Error('request timed out after ' + span(ms) + ': ' + String((init && init.method) || 'GET').toUpperCase() + ' ' + redact(String(url)).slice(0, 300));
+    return new Promise((resolve, reject) => {
+        const onAbort = () => { const e = named(); onTimeout(e.message); reject(e); };
+        signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve().then(() => source(url, { ...(init || {}), signal })).then(
+            (res) => { signal.removeEventListener('abort', onAbort); resolve(res); },
+            (e) => { signal.removeEventListener('abort', onAbort); reject(signal.aborted ? named() : e); });
+    });
+};
+// The Log Script's ?action=read reply: JSON, or JSONP when a callback was sent. A non-JSON body or success: false is a failed read.
+const sheetEntriesOf = async (res) => {
+    if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : 'no response'));
+    const text = String(await res.text()), wrapped = text.match(/^\s*[A-Za-z_$][\w$.]*\s*\(([\s\S]*)\)\s*;?\s*$/);
+    let data; try { data = JSON.parse(wrapped ? wrapped[1] : text); } catch (e) { throw new Error('the read is not JSON: ' + text.slice(0, 80).replace(/\s+/g, ' ')); }
+    if (!data || data.success === false || !Array.isArray(data.entries)) throw new Error('the read did not succeed' + (data && data.error ? ': ' + String(data.error).slice(0, 120) : ''));
+    return data.entries;
+};
 
 const makeRedactor = (token) => {
     const forms = token ? [...new Set([token, encodeURIComponent(token)])].filter(Boolean) : [];
@@ -45,15 +84,27 @@ const makeRedactor = (token) => {
 };
 
 const parseArgs = (argv) => {
-    const o = { log: 'off' }, valued = ['html', 'out', 'token-file', 'base-url', 'raw', 'log'];
+    const o = { log: 'off' }, valued = ['html', 'out', 'token-file', 'base-url', 'raw', 'log', 'file', 'date', 'export'], flags = ['save-log', 'dry-run'], given = [];
     for (let i = 0; i < argv.length; i++) {
         const m = String(argv[i]).match(/^--([a-z-]+)(?:=(.*))?$/);
+        if (m && flags.includes(m[1])) { if (m[2] !== undefined) throw new Error('--' + m[1] + ' takes no value'); o[m[1]] = true; given.push(m[1]); continue; }
         if (!m || !valued.includes(m[1])) throw new Error('unknown argument: ' + argv[i]);
         o[m[1]] = m[2] !== undefined ? m[2] : argv[++i];
         if (o[m[1]] === undefined) throw new Error('missing value for --' + m[1]);
+        given.push(m[1]);
     }
     if (!['off', 'on'].includes(o.log)) throw new Error('--log must be off or on');
+    Object.defineProperty(o, 'given', { value: given, enumerable: false });
     return o;
+};
+// Which arguments belong to which mode. A message means a usage error: exit 2, with nothing read and nothing sent.
+const usageError = (args) => {
+    const has = (k) => args.given.includes(k);
+    if (!has('save-log')) { const stray = ['dry-run', 'file', 'date', 'export'].filter(has); return stray.length ? '--' + stray[0] + ' needs --save-log' : null; }
+    const clash = ['token-file', 'raw', 'log', 'base-url'].filter(has); if (clash.length) return '--save-log does not take --' + clash[0];
+    const missing = ['html', 'file', 'out'].filter(k => !has(k)); if (missing.length) return '--save-log needs --' + missing[0];
+    if (has('date') === has('export')) return '--save-log needs --date or --export, one of them';
+    return null;
 };
 
 const readToken = (env, tokenFile) => {
@@ -161,19 +212,7 @@ const runExport = (opts) => {
         const copyGapMs = (raw && raw.meta.dataFetchedAt && raw.meta.capturedAt) ? new Date(raw.meta.capturedAt).getTime() - new Date(raw.meta.dataFetchedAt).getTime() : 0;
         const source = replay ? makeFixtureFetch(fixture) : (opts.fetchImpl || globalThis.fetch);
         if (typeof source !== 'function') return finish(1, 'no fetch implementation available (Node 22 or later is required)');
-        // live: a request whose caller set no signal gets one, and fails by name when it fires even if the transport ignores the signal
-        const upstream = replay ? source : (url, init) => {
-            if (init && init.signal) return source(url, init);
-            const signal = AbortSignal.timeout(requestTimeoutMs);
-            const named = () => new Error('request timed out after ' + span(requestTimeoutMs) + ': ' + String((init && init.method) || 'GET').toUpperCase() + ' ' + redact(String(url)).slice(0, 300));
-            return new Promise((resolve, reject) => {
-                const onAbort = () => { const e = named(); timeouts.push(e.message); warn(e.message); reject(e); };
-                signal.addEventListener('abort', onAbort, { once: true });
-                Promise.resolve().then(() => source(url, { ...(init || {}), signal })).then(
-                    (res) => { signal.removeEventListener('abort', onAbort); resolve(res); },
-                    (e) => { signal.removeEventListener('abort', onAbort); reject(signal.aborted ? named() : e); });
-            });
-        };
+        const upstream = replay ? source : withRequestTimeout(source, requestTimeoutMs, redact, (message) => { timeouts.push(message); warn(message); });
 
         // an apiSecret is refused by construction: the config the build reads carries an empty one
         const store = { nightscoutConfig: JSON.stringify({ baseUrl: replay ? REPLAY_NS_URL : String(opts.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''), apiSecret: '', token: replay ? REPLAY_TOKEN : token }) };
@@ -269,14 +308,7 @@ const runExport = (opts) => {
         const stuck = open.filter(e => !e.post);
         if (stuck.length) return finish(1, 'a request did not complete within ' + span(settleMs) + ' of the Copy: ' + stuck.slice(0, 3).map(e => e.label).join('; '));
         // a sheet write with no reply (or a failed one) is looked for on the sheet; whatever the read finds, the Copy is written
-        const readSheet = async () => {
-            const res = await upstream(logScriptUrl + '?action=read&days=1', { redirect: 'follow' });
-            if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : 'no response'));
-            const text = String(await res.text()), wrapped = text.match(/^\s*[A-Za-z_$][\w$.]*\s*\(([\s\S]*)\)\s*;?\s*$/);
-            let data; try { data = JSON.parse(wrapped ? wrapped[1] : text); } catch (e) { throw new Error('the read is not JSON: ' + text.slice(0, 80).replace(/\s+/g, ' ')); }
-            if (!data || data.success === false || !Array.isArray(data.entries)) throw new Error('the read did not succeed' + (data && data.error ? ': ' + String(data.error).slice(0, 120) : ''));
-            return data.entries;
-        };
+        const readSheet = async () => sheetEntriesOf(await upstream(logScriptUrl + '?action=read&days=1', { redirect: 'follow' }));
         for (const post of posts.filter(p => p.sent === true && p.confirmedBy !== 'reply')) {
             post.confirmed = false;
             if (post.payloadTimestamp === null) { warn('sheet write sent; no timestamp to confirm it by'); continue; }
@@ -334,7 +366,124 @@ const runExport = (opts) => {
     });
 };
 
-module.exports = { runExport, makeRedactor, makeFixtureFetch, fixtureOfRaw, parseArgs, readToken, proxyMode, needsProxyReexec };
+// opts: { html, file, out, date | export, dryRun, fetchImpl, now, readbackAttempts, readbackGapMs, requestTimeoutMs, runTimeoutMs, say }. Resolves { exitCode, report }.
+const runSaveLog = (opts) => {
+    const t0 = Date.now(), out = opts.out;
+    const requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, runTimeoutMs = opts.runTimeoutMs ?? RUN_TIMEOUT_MS;
+    const readbackAttempts = opts.readbackAttempts ?? READBACK_ATTEMPTS, readbackGapMs = opts.readbackGapMs ?? READBACK_GAP_MS;
+    const nowMs = () => { const n = typeof opts.now === 'function' ? opts.now() : opts.now; return n === undefined || n === null ? Date.now() : new Date(n).getTime(); };
+    const say = opts.say || ((line) => console.log(line));
+    const report = { ok: false, mode: 'save-log', status: 'refused', date: null, dateSource: null, dataFetchedAt: null, logScriptUrl: null, textLength: null, previousLength: null,
+                     reply: null, readback: null, error: null, durationMs: null };
+    let finished = null, sent = false;
+    // the URL is in the report and nowhere else: not in the error text, not on stdout
+    const scrub = (s) => (report.logScriptUrl ? String(s).split(report.logScriptUrl).join('<logScriptUrl>') : String(s));
+    const finish = (exitCode, status, error) => {
+        if (finished) return finished;
+        report.ok = exitCode === 0; report.status = status; report.error = error ? scrub(error).slice(0, 2000) : null; report.durationMs = Date.now() - t0;
+        if (out) { try { fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, SAVE_LOG_FILES.report), JSON.stringify(report, null, 2)); } catch (e) { /* the line below still reports the run */ } }
+        say(exitCode === 0 ? 'run_export: save-log ' + status + ' — ' + report.date + ', ' + report.textLength + ' chars' : 'run_export: save-log FAILED — ' + (report.error || 'unknown error'));
+        finished = { exitCode, report };
+        return finished;
+    };
+    // before the POST nothing was sent, so a failure is a refusal; after it, the entry may be on the sheet and is not confirmed
+    const fail = (error) => finish(1, sent ? 'not_confirmed' : 'refused', sent && !/^sent; |does not hold the entry/.test(error) ? 'sent; ' + error : error);
+    const onDrained = () => { if (finished) return; fail(SAVE_LOG_DRAINED_ERROR); process.exit(1); };
+    let watchdog = null;
+    const timedOut = new Promise((resolve) => { watchdog = setTimeout(() => { if (finished) return; resolve(fail('timed out after ' + span(runTimeoutMs))); }, runTimeoutMs); if (typeof watchdog.unref === 'function') watchdog.unref(); });
+    process.on('beforeExit', onDrained);
+    const main = async () => {
+    try {
+        if (!opts.html || !opts.file || !out) return fail('missing ' + (!opts.html ? '--html' : !opts.file ? '--file' : '--out'));
+        if ((opts.date === undefined || opts.date === null) === (opts.export === undefined || opts.export === null)) return fail('give --date or --export, one of them');
+        fs.mkdirSync(out, { recursive: true });
+        // a failed run must not leave an earlier run's report where the session would read it
+        if (fs.existsSync(path.join(out, SAVE_LOG_FILES.report))) fs.unlinkSync(path.join(out, SAVE_LOG_FILES.report));
+
+        let date;
+        if (opts.date !== undefined && opts.date !== null) {
+            if (!isCalendarDate(opts.date)) return fail('--date is not a calendar date in the form YYYY-MM-DD: ' + String(opts.date).slice(0, 40));
+            date = opts.date; report.dateSource = 'date';
+        } else {
+            report.dateSource = 'export';
+            let exp; try { exp = JSON.parse(fs.readFileSync(opts.export, 'utf8')); } catch (e) { return fail('the export could not be read as JSON: ' + path.basename(String(opts.export))); }
+            const fetchedAt = exp && exp.meta ? exp.meta.dataFetchedAt : null, ms = typeof fetchedAt === 'string' ? Date.parse(fetchedAt) : NaN;
+            if (!Number.isFinite(ms)) return fail('meta.dataFetchedAt is absent or does not parse in ' + path.basename(String(opts.export)));
+            date = nyDateOf(ms); report.dataFetchedAt = fetchedAt;
+        }
+        report.date = date;
+
+        let text; try { text = entryText(fs.readFileSync(opts.file, 'utf8')); } catch (e) { return fail('the entry file could not be read: ' + path.basename(String(opts.file))); }
+        report.textLength = text.length;
+        if (!text) return fail('the entry is empty');
+        if (text.length > SAVE_LOG_MAX_CHARS) return fail('the entry is ' + text.length + ' characters; a sheet cell holds ' + SAVE_LOG_MAX_CHARS);
+        if ('=+-@'.includes(text[0])) return fail('the entry starts with "' + text[0] + '", which the sheet would read as a formula');
+
+        let html; try { html = fs.readFileSync(opts.html, 'utf8'); } catch (e) { return fail('the build could not be read: ' + path.basename(String(opts.html))); }
+        const urls = [...new Set([...html.matchAll(LOG_SCRIPT_URL_IN_BUILD)].map(m => m[1]))];
+        if (urls.length !== 1) return fail('found ' + urls.length + ' Log Script URLs in ' + path.basename(String(opts.html)) + '; exactly one is needed');
+        const url = urls[0]; report.logScriptUrl = url;
+
+        const today = nyDateOf(nowMs()), daysBack = Math.round((utcDayOf(today) - utcDayOf(date)) / 86400000);
+        if (daysBack < 0) return fail(date + ' is after today in New York (' + today + '); nothing was sent');
+        if (daysBack > SAVE_LOG_MAX_DAYS_BACK) return fail(date + ' is ' + daysBack + ' days back; the save reads at most ' + SAVE_LOG_MAX_DAYS_BACK + ' days back. Nothing was sent.');
+        const days = Math.min(SAVE_LOG_MAX_READ_DAYS, Math.max(SAVE_LOG_MIN_READ_DAYS, daysBack + 2));
+
+        const source = opts.fetchImpl || globalThis.fetch;
+        if (typeof source !== 'function') return fail('no fetch implementation available (Node 22 or later is required)');
+        const request = withRequestTimeout(source, requestTimeoutMs, scrub, () => {});
+        const readRows = async () => (await sheetEntriesOf(await request(url + '?action=read&days=' + days, { redirect: 'follow' })))
+            .filter(e => e && typeof e.date === 'string' && Number.isFinite(Date.parse(e.date)) && nyDateOf(Date.parse(e.date)) === date);
+
+        let rows; try { rows = await readRows(); } catch (e) { if (finished) return finished; return fail('could not read the sheet before writing: ' + ((e && e.message) || e) + '; nothing was sent'); }
+        if (finished) return finished;
+        if (rows.length === 0) return fail('no sheet row for ' + date + '; the scheduled run writes it. Nothing was sent.');
+        if (rows.length > 1) return fail(rows.length + ' sheet rows for ' + date + '; nothing was sent');
+        const previous = entryText(rows[0].decisionLog);
+        fs.writeFileSync(path.join(out, SAVE_LOG_FILES.previous), previous);
+        report.previousLength = previous.length;
+        if (previous === text) return finish(0, 'unchanged', null);
+        if (opts.dryRun) return finish(0, 'dry-run', null);
+
+        sent = true; report.reply = { received: false, status: null };
+        try {
+            const res = await request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'follow', body: JSON.stringify({ date, decisionLogOnly: true, decisionLog: text }) });
+            report.reply = { received: true, status: res && typeof res.status === 'number' ? res.status : null };
+        } catch (e) { report.reply = { received: false, status: null }; }
+        if (finished) return finished;
+
+        // the reply says the script ran; only the row says what the cell holds
+        const rb = { attempts: 0, matchedRows: null, lengthFound: null }; report.readback = rb;
+        let lastError = null, read = false;
+        for (let i = 0; i < readbackAttempts; i++) {
+            await new Promise((resolve) => setTimeout(resolve, readbackGapMs));
+            if (finished) return finished;
+            rb.attempts = i + 1;
+            try {
+                const found = await readRows(), held = found.length === 1 ? entryText(found[0].decisionLog) : null;
+                read = true; rb.matchedRows = found.length; rb.lengthFound = held === null ? null : held.length;
+                if (held === text) return finish(0, 'confirmed', null);
+            } catch (e) { lastError = (e && e.message) || String(e); }
+            if (finished) return finished;
+        }
+        if (!read) return fail('sent; read-back failed: ' + lastError);
+        return fail(rb.matchedRows === 1 ? 'the sheet row for ' + date + ' does not hold the entry (' + rb.lengthFound + ' chars found, ' + text.length + ' sent)'
+                                         : 'the sheet row for ' + date + ' does not hold the entry (' + rb.matchedRows + ' rows found for that date on read-back, ' + text.length + ' chars sent)');
+    } catch (e) {
+        if (finished) return finished;
+        return fail((e && e.message) || String(e));
+    }
+    };
+    return Promise.race([main(), timedOut]).finally(() => {
+        clearTimeout(watchdog);
+        process.removeListener('beforeExit', onDrained);
+    });
+};
+
+module.exports = { runExport, runSaveLog, makeRedactor, makeFixtureFetch, fixtureOfRaw, parseArgs, usageError, readToken, proxyMode, needsProxyReexec };
+
+const USAGE = 'usage: node run_export.js --html index.html --out <dir> [--token-file <path>] [--base-url <url>] [--log=off|on] [--raw <raw_fetch.json>]\n'
+            + '       node run_export.js --save-log --html index.html --file <entry file> --out <dir> (--date YYYY-MM-DD | --export <export.json>) [--dry-run]';
 
 if (require.main === module) {
     const env = process.env;
@@ -346,11 +495,16 @@ if (require.main === module) {
     (async () => {
         let args;
         try { args = parseArgs(process.argv.slice(2)); }
-        catch (e) { console.error('run_export: ' + e.message + '\nusage: node run_export.js --html index.html --out <dir> [--token-file <path>] [--base-url <url>] [--log=off|on] [--raw <raw_fetch.json>]'); process.exit(2); }
+        catch (e) { console.error('run_export: ' + e.message + '\n' + USAGE); process.exit(2); }
+        const misuse = usageError(args);
+        if (misuse) { console.error('run_export: ' + misuse + '\n' + USAGE); process.exit(2); }
+        const saveLog = args['save-log'] === true;
         let token = null;
-        try { token = args.raw ? null : readToken(env, args['token-file']); }
+        try { token = (saveLog || args.raw) ? null : readToken(env, args['token-file']); }
         catch (e) { console.error('run_export: the token file could not be read'); process.exit(1); }
-        const { exitCode } = await runExport({ html: args.html, out: args.out, token, baseUrl: args['base-url'], log: args.log, raw: args.raw, env });
+        const { exitCode } = saveLog
+            ? await runSaveLog({ html: args.html, file: args.file, out: args.out, date: args.date, export: args.export, dryRun: args['dry-run'] === true })
+            : await runExport({ html: args.html, out: args.out, token, baseUrl: args['base-url'], log: args.log, raw: args.raw, env });
         process.exit(exitCode);
     })().catch(() => { console.error('run_export: FAILED — unexpected error'); process.exit(1); });
 }
