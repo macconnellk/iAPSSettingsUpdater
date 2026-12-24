@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Daily Insulin Settings Review v4.4.1</title>
+    <title>Daily Insulin Settings Review v4.5.0</title>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
@@ -3889,7 +3889,9 @@
                                 'safetyFacts.sleepWindowLowRuns and lowEvents[].runs[] inSleepWindow / subFiftyFour — DEF-306',
                                 'mealPlans.records[].rescue, gramsNonRescue, rescueOnly (the mealPlans window) — DEF-311',
                                 'ownerQuestions (window, rows) — DEF-305',
-                                'constraintBinding (window, byHour, episodes) — DEF-314'],
+                                'constraintBinding (window, byHour, episodes) — DEF-314',
+                                'kpiInputs (windows, days, nights, cgmActivePct) — DEF-329',
+                                'dayTypeOutcomes (days, windows) — DEF-330'],
                 notClockDependent: ['presetCatalog — a stored profile document; no clock is read (v4.2.5)', 'sleepModeObserved — the records\' own timestamps only; asOf marks a night still open at fetch (DEF-282)',
                                     'sleepModeObserved.nights[].hypoEntries and hypoEntryBands — the records\' own timestamps only (DEF-310)',
                                     'presetCatalog presets[].insulinEffect — a stored profile document; no clock is read (DEF-307)',
@@ -4906,6 +4908,179 @@
             return { byHour, episodes: episodeOut, examples,
                      meta: { window: { start: win.start, end: win.end }, loopsInWindow: loops.length, duplicateCyclesDropped: dd.dropped, recordsWithoutReason, episodesOmitted: { ...CONSTRAINT_EPISODES_OMITTED },
                              markerRules: Object.fromEntries(CONSTRAINT_MARKERS.map(mk => [mk.key, mk.direction + ' — ' + mk.rule])), basis: CONSTRAINT_BINDING_BASIS } };
+        };
+        // DEF-329, DEF-330: the weekly performance review needs TIR 70–180 and TITR 70–140 over 14 and 28 complete days, and by type of day.
+        // The analysis fetch holds 8 days and calculateAGP counts range on the Clarity day/night rule, so neither could supply them.
+        // Both fields are measurement only: no nightly rule reads them, and the KPI targets are the owner's, kept in the review skill.
+        const LONG_HORIZON_DAYS = 28;
+        // Names as in the instructions and on the phone. Activity Next Morning, Hypo Treatment and Night Correct are not activity starts.
+        const ACTIVITY_PRESET_NAMES = ['Exercise Mode', 'Post Practice Eating', 'Game then Post Eating'];
+        const KPI_WINDOWS = { d14: 14, d28: LONG_HORIZON_DAYS };
+        const KPI_WINDOW_RULE = 'complete local days only: d14 = the 14 local dates before asOf\'s local date, d28 = the 28; asOf\'s own date is excluded; start = the first day 00:00 local, end = the last day 24:00 local';
+        const KPI_POPULATION = 'glucose = analysis fetch + longHorizon segment, keep-first per minute (dateString to the minute; a record without dateString is dropped and counted in unkeyable), then 20 < sgv < 500; treatments = analysis fetch + segment, keep-first per _id';
+        const KPI_BINS = { tir: '70 ≤ v ≤ 180', titr: '70 ≤ v ≤ 140', tbr70: 'v < 70', tbr54: 'v < 54', tar180: 'v > 180', tar250: 'v > 250' };
+        const KPI_GRI_FORMULA = 'GRI (Klonoff 2023) = min(100, 3.0 × hypo + 1.6 × hyper); hypo = %<54 + 0.8 × %54–69; hyper = %>250 + 0.5 × %181–250; from unrounded percentages; overall only';
+        const KPI_CGM_ACTIVE_RULE = 'readings ÷ expected readings × 100, capped at 100; expected = every 5-min slot of every calendar day (or period) in the window, with or without data, DST-correct; a day without data lowers it, and so does a failed or skipped long-horizon segment (read meta.longHorizon first); a cell with no readings is 0';
+        const KPI_OVERNIGHT_RULE = 'a night is keyed by its evening\'s local date D and spans D 22:00 to D+1 06:00 local, by treatment created_at; carbEntries = treatments with carbs > 0; hypoPresetStarts = exercise-type treatments whose notes name a RESCUE_PRESET_NAMES preset; a night that ends after asOf is complete: false and still counted; no rescue vs snack split: that call is the review\'s (the rescue rule lives in mealPlans)';
+        const KPI_BASIS = 'measurement only, for the weekly performance review (KPI targets are the owner\'s and live in the review skill); thresholds 70–180 / 70–140 / <70 / <54 / >180 / >250 are the international consensus bins, not calculateAGP\'s day/night 70–160/70–140 rule; agp7day is unchanged; nightly rules do not read this field (DEF-329)';
+        const DAY_TYPE_VALUES = { weekpart: ['weekday', 'weekend'], activityPreset: ['yes', 'no'], podDay: ['day1', 'later', 'unknown'], sensorDay: ['day1', 'later', 'unknown'] };
+        const DAY_TYPE_RULES = {
+            weekpart: 'local getDay() 0 or 6 → weekend, else weekday (a weekday is not necessarily a school day)',
+            activityPreset: 'yes if an exercise-type treatment whose notes name an ACTIVITY_PRESET_NAMES preset has created_at on that local date, else no',
+            podDay: 'deviceAgeHoursAt(treatments, \'pod\', local noon of the date): null → unknown; under 24 h → day1; else later',
+            sensorDay: 'deviceAgeHoursAt(treatments, \'sensor\', local noon of the date): null → unknown; under 24 h → day1; else later'
+        };
+        const DAY_TYPE_BASIS = 'measurement only; day types the export can infer from Nightscout alone. School holidays are not known to the tool (weekday ≠ school day) and PE without a preset is not seen (PE is read from the Ben Activities calendar, which the tool does not read); the review owns any conclusion (DEF-330)';
+        const kpiEmptyBins = () => ({ vlow: 0, low: 0, titr: 0, tir: 0, high: 0, vhigh: 0, sum: 0, sumSq: 0 });
+        const kpiCountInto = (bins, v) => {
+            if (v < 54) bins.vlow++; else if (v < 70) bins.low++;
+            if (v >= 70 && v <= 140) bins.titr++;
+            if (v >= 70 && v <= 180) bins.tir++;
+            if (v > 180 && v <= 250) bins.high++; else if (v > 250) bins.vhigh++;
+            bins.sum += v; bins.sumSq += v * v;
+        };
+        const kpiTreatmentMs = (t) => { const ms = Date.parse(t?.created_at); return Number.isFinite(ms) ? new Date(t.created_at).getTime() : NaN; };
+        // The one per-day population both fields pool from: complete local days only, so asOf's own date is never in it.
+        const buildLongHorizonDays = (nightscoutData, { asOf = null } = {}) => {
+            const seenMinutes = new Set(), keyed = [];
+            let unkeyable = 0, latestMs = -Infinity;
+            [...(nightscoutData?.glucose || []), ...(nightscoutData?.longHorizon?.glucose || [])].forEach(r => {
+                if (!r || !r.dateString) { unkeyable++; return; }
+                const minuteKey = String(r.dateString).substring(0, 16);
+                if (seenMinutes.has(minuteKey)) return;
+                seenMinutes.add(minuteKey);
+                const ms = new Date(r.dateString).getTime();
+                if (Number.isFinite(ms)) latestMs = Math.max(latestMs, ms);
+                keyed.push({ ms, v: r.sgv });
+            });
+            const seenIds = new Set();
+            const treatments = [...(nightscoutData?.treatments || []), ...(nightscoutData?.longHorizon?.treatments || [])].filter(t => {
+                if (!t) return false;
+                if (t._id == null) return true;
+                if (seenIds.has(t._id)) return false;
+                seenIds.add(t._id);
+                return true;
+            });
+            const pin = pinnedAnalysisWindow(asOf, LONG_HORIZON_DAYS, latestMs);
+            const a = new Date(pin.endMs), byDate = new Map();
+            const days = Array.from({ length: LONG_HORIZON_DAYS }, (_, i) => {
+                const back = LONG_HORIZON_DAYS - i;
+                const start = new Date(a.getFullYear(), a.getMonth(), a.getDate() - back, 0, 0, 0, 0);
+                const end = new Date(a.getFullYear(), a.getMonth(), a.getDate() - back + 1, 0, 0, 0, 0);
+                const byPeriod = {};
+                CIRCADIAN_PERIODS.forEach(p => {
+                    const pStart = new Date(start.getFullYear(), start.getMonth(), start.getDate(), p.startHour, 0, 0, 0);
+                    const pEnd = new Date(start.getFullYear(), start.getMonth(), start.getDate(), p.endHour, 0, 0, 0);
+                    byPeriod[p.name] = { readings: 0, expectedReadings: (pEnd.getTime() - pStart.getTime()) / 300000, bins: kpiEmptyBins() };
+                });
+                const row = { date: getLocalDateString(start), startMs: start.getTime(), endMs: end.getTime(), readings: 0,
+                              expectedReadings: (end.getTime() - start.getTime()) / 300000, bins: kpiEmptyBins(), byPeriod };
+                byDate.set(row.date, row);
+                return row;
+            });
+            keyed.forEach(({ ms, v }) => {
+                if (!(Number.isFinite(v) && v > 20 && v < 500) || !Number.isFinite(ms)) return;
+                const d = new Date(ms), row = byDate.get(getLocalDateString(d));
+                if (!row) return;
+                row.readings++; kpiCountInto(row.bins, v);
+                const period = CIRCADIAN_PERIODS.find(p => d.getHours() >= p.startHour && d.getHours() < p.endHour);
+                if (period) { row.byPeriod[period.name].readings++; kpiCountInto(row.byPeriod[period.name].bins, v); }
+            });
+            return { asOf: new Date(pin.endMs).toISOString(), asOfMs: pin.endMs, asOfBasis: pin.basis, days, treatments, unkeyable };
+        };
+        const kpiPool = (cells) => cells.reduce((acc, c) => {
+            acc.readings += c.readings; acc.expectedReadings += c.expectedReadings;
+            Object.keys(acc.bins).forEach(k => { acc.bins[k] += c.bins[k]; });
+            return acc;
+        }, { readings: 0, expectedReadings: 0, bins: kpiEmptyBins() });
+        const kpiRound1 = (x) => Math.round(x * 10) / 10;
+        const kpiPct = (cell, ...keys) => keys.reduce((s, k) => s + cell.bins[k], 0) / cell.readings * 100;
+        const kpiMetrics = (cell) => {
+            const n = cell.readings, expected = cell.expectedReadings;
+            if (!(n > 0)) return { readings: 0, expectedReadings: expected, cgmActivePct: expected > 0 ? 0 : null,
+                                   tir: null, titr: null, tbr70: null, tbr54: null, tar180: null, tar250: null, mean: null, cv: null, gmi: null };
+            const mean = cell.bins.sum / n, sd = Math.sqrt(Math.max(0, cell.bins.sumSq / n - mean * mean));
+            return { readings: n, expectedReadings: expected, cgmActivePct: expected > 0 ? kpiRound1(Math.min(100, n / expected * 100)) : null,
+                     tir: kpiRound1(kpiPct(cell, 'tir')), titr: kpiRound1(kpiPct(cell, 'titr')), tbr70: kpiRound1(kpiPct(cell, 'vlow', 'low')), tbr54: kpiRound1(kpiPct(cell, 'vlow')),
+                     tar180: kpiRound1(kpiPct(cell, 'high', 'vhigh')), tar250: kpiRound1(kpiPct(cell, 'vhigh')),
+                     mean: kpiRound1(mean), cv: kpiRound1(sd / mean * 100), gmi: kpiRound1(3.31 + 0.02392 * mean) };
+        };
+        const kpiGri = (cell) => {
+            if (!(cell.readings > 0)) return { value: null, hypo: null, hyper: null };
+            const hypo = kpiPct(cell, 'vlow') + 0.8 * kpiPct(cell, 'low'), hyper = kpiPct(cell, 'vhigh') + 0.5 * kpiPct(cell, 'high');
+            return { value: kpiRound1(Math.min(100, 3.0 * hypo + 1.6 * hyper)), hypo: kpiRound1(hypo), hyper: kpiRound1(hyper) };
+        };
+        const kpiOvernight = (days, treatments, asOfMs, withPerNight) => {
+            const perNight = days.map(day => {
+                const d = new Date(day.startMs);
+                const from = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 22, 0, 0, 0).getTime();
+                const to = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 6, 0, 0, 0).getTime();
+                const night = { night: day.date, carbEntries: 0, carbGrams: 0, hypoPresetStarts: 0, complete: !(to > asOfMs) };
+                treatments.forEach(t => {
+                    const ms = kpiTreatmentMs(t);
+                    if (!Number.isFinite(ms) || ms < from || ms >= to) return;
+                    if (Number.isFinite(t.carbs) && t.carbs > 0) { night.carbEntries++; night.carbGrams += t.carbs; }
+                    if (/exercise/i.test(t.eventType) && RESCUE_PRESET_NAMES.includes(String(t.notes).trim())) night.hypoPresetStarts++;
+                });
+                return night;
+            });
+            const total = (k) => perNight.reduce((s, n) => s + n[k], 0);
+            const out = { nights: perNight.length, nightsWithAny: perNight.filter(n => n.carbEntries > 0 || n.hypoPresetStarts > 0).length,
+                          carbEntries: total('carbEntries'), carbGrams: total('carbGrams'), hypoPresetStarts: total('hypoPresetStarts') };
+            if (withPerNight) out.perNight = perNight;
+            return out;
+        };
+        const buildKpiInputs = (nightscoutData) => {
+            const lh = buildLongHorizonDays(nightscoutData, { asOf: nightscoutData?.fetchedAt ?? null });
+            const windows = {};
+            Object.entries(KPI_WINDOWS).forEach(([key, n]) => {
+                const days = lh.days.slice(-n), overall = kpiPool(days), byPeriod = {};
+                CIRCADIAN_PERIODS.forEach(p => { byPeriod[p.name] = kpiMetrics(kpiPool(days.map(d => d.byPeriod[p.name]))); });
+                windows[key] = { start: new Date(days[0].startMs).toISOString(), end: new Date(days[days.length - 1].endMs).toISOString(), days: days.length,
+                                 daysWithReadings: days.filter(d => d.readings > 0).length, overall: { ...kpiMetrics(overall), gri: kpiGri(overall) }, byPeriod,
+                                 overnight: kpiOvernight(days, lh.treatments, lh.asOfMs, n === LONG_HORIZON_DAYS) };
+            });
+            const seg = nightscoutData?.longHorizon;
+            return { windows,
+                     meta: { asOf: lh.asOf, asOfBasis: lh.asOfBasis, windowRule: KPI_WINDOW_RULE, population: KPI_POPULATION, bins: { ...KPI_BINS }, griFormula: KPI_GRI_FORMULA,
+                             cgmActiveRule: KPI_CGM_ACTIVE_RULE, overnightRule: KPI_OVERNIGHT_RULE,
+                             longHorizon: seg ? { startISO: seg.startISO ?? null, endISO: seg.endISO ?? null, counts: seg.counts ?? null, truncated: seg.truncated ?? null, error: seg.error ?? null, skipped: seg.skipped ?? null } : null,
+                             unkeyable: lh.unkeyable, basis: KPI_BASIS } };
+        };
+        const dayTypeMetrics = (cell) => {
+            if (!(cell.readings > 0)) return { readings: 0, tir: null, titr: null, tbr70: null, tar250: null };
+            return { readings: cell.readings, tir: kpiRound1(kpiPct(cell, 'tir')), titr: kpiRound1(kpiPct(cell, 'titr')), tbr70: kpiRound1(kpiPct(cell, 'vlow', 'low')), tar250: kpiRound1(kpiPct(cell, 'vhigh')) };
+        };
+        const buildDayTypeOutcomes = (nightscoutData) => {
+            const lh = buildLongHorizonDays(nightscoutData, { asOf: nightscoutData?.fetchedAt ?? null });
+            const activityStarts = lh.treatments
+                .filter(t => /exercise/i.test(t.eventType) && ACTIVITY_PRESET_NAMES.includes(String(t.notes).trim()))
+                .map(t => ({ ms: kpiTreatmentMs(t), name: String(t.notes).trim() }))
+                .filter(s => Number.isFinite(s.ms));
+            const ageDay = (kind, noonMs) => { const h = deviceAgeHoursAt(lh.treatments, kind, noonMs); return h === null ? 'unknown' : h < 24 ? 'day1' : 'later'; };
+            const typed = lh.days.map(day => {
+                const d = new Date(day.startMs), noonMs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12, 0, 0, 0).getTime();
+                const firstStart = new Map();
+                activityStarts.forEach(s => { if (s.ms >= day.startMs && s.ms < day.endMs && !(firstStart.get(s.name) <= s.ms)) firstStart.set(s.name, s.ms); });
+                const activityPresets = ACTIVITY_PRESET_NAMES.filter(n => firstStart.has(n)).sort((x, y) => firstStart.get(x) - firstStart.get(y));
+                return { day, row: { date: day.date, weekpart: (d.getDay() === 0 || d.getDay() === 6) ? 'weekend' : 'weekday', activityPreset: activityPresets.length > 0 ? 'yes' : 'no', activityPresets,
+                                     podDay: ageDay('pod', noonMs), sensorDay: ageDay('sensor', noonMs), readings: day.readings } };
+            });
+            const windows = {};
+            Object.entries(KPI_WINDOWS).forEach(([key, n]) => {
+                const inWindow = typed.slice(-n);
+                windows[key] = {};
+                Object.entries(DAY_TYPE_VALUES).forEach(([dimension, values]) => {
+                    windows[key][dimension] = {};
+                    values.forEach(value => {
+                        const days = inWindow.filter(x => x.row[dimension] === value).map(x => x.day), byPeriod = {};
+                        CIRCADIAN_PERIODS.forEach(p => { byPeriod[p.name] = dayTypeMetrics(kpiPool(days.map(d => d.byPeriod[p.name]))); });
+                        windows[key][dimension][value] = { days: days.length, daysWithReadings: days.filter(d => d.readings > 0).length, overall: dayTypeMetrics(kpiPool(days)), byPeriod };
+                    });
+                });
+            });
+            return { days: typed.map(x => x.row), windows,
+                     meta: { asOf: lh.asOf, asOfBasis: lh.asOfBasis, dimensionRules: { ...DAY_TYPE_RULES }, activityPresetNames: [...ACTIVITY_PRESET_NAMES], completeDaysOnly: true, basis: DAY_TYPE_BASIS } };
         };
         const AUTOISF_AT_EVENT_BASIS = 'per dose: the devicestatus record that issued an SMB carries that SMB (`Microbolusing xU` within ' + (AUTOISF_SMB_MATCH_MS / 60000) + ' min, units within ' + AUTOISF_SMB_UNITS_TOL + ') → exact; a manual bolus gets the loop state at its timestamp (before-record) → loop_state_only (the bolus calculator\'s ISF is not in the feed); no record within the before-lookup window → unavailable; duraMinutesInWindow = ' + AUTOISF_RECORD_MIN + ' min × records in the window with dura > 1 (asserted cycle length); correctionAuthority is unchanged and stays on the profile ISF (DEF-269)';
         const autoISFAtTime = (observed, deviceStatus, treatments, dateLike) => {
@@ -14098,7 +14273,7 @@
                 if (primaryBundlesCheck.length === 0 && !hasUrgent && basalRatioOk && tirOk && veryLowOk && !hasSignificantSignals && !hasDivergences) {
                     return atExportBoundary({
                         meta: {
-                            version: '4.4.1',
+                            version: '4.5.0',
                             timestamp: new Date().toISOString(),
                             localTimestamp: new Date().toLocaleString(),
                             analysisWindow: config.basalSignalWindow || 7,
@@ -14206,6 +14381,8 @@
                         sleepModeObserved: (Array.isArray(analysisResults?.nightscoutData?.deviceStatus) && analysisResults.nightscoutData.deviceStatus.length) ? buildSleepModeObserved(analysisResults.nightscoutData.deviceStatus, { asOf: analysisResults.nightscoutData.fetchedAt ?? null }) : UNAVAILABLE('sleepModeObserved'),
                         // DEF-314: the loop's binding limits and amplifiers, per hour and per episode. Both emitters.
                         constraintBinding: (Array.isArray(analysisResults?.nightscoutData?.deviceStatus) && analysisResults.nightscoutData.deviceStatus.length) ? buildConstraintBinding(analysisResults.nightscoutData, { asOf: analysisResults.nightscoutData.fetchedAt, analysisWindowDays: config.basalSignalWindow || 7 }) : UNAVAILABLE('constraintBinding'),
+                        kpiInputs: (Array.isArray(analysisResults?.nightscoutData?.glucose) && analysisResults.nightscoutData.glucose.length) ? buildKpiInputs(analysisResults.nightscoutData) : UNAVAILABLE('kpiInputs'),
+                        dayTypeOutcomes: (Array.isArray(analysisResults?.nightscoutData?.glucose) && analysisResults.nightscoutData.glucose.length) ? buildDayTypeOutcomes(analysisResults.nightscoutData) : UNAVAILABLE('dayTypeOutcomes'),
                         appliedBasalDelta: hMeta.historyAvailable ? computeAppliedBasalDelta(cachedHistory, schedules?.basal, analysisResults?.nightscoutData?.fetchedAt ?? null) : UNAVAILABLE('appliedBasalDelta'),
                         currentIOB: currentIOBDiagnostic(analysisResults?.nightscoutData?.deviceStatus, ledgerParseTime(analysisResults?.nightscoutData?.fetchedAt) || new Date())
                     });
@@ -14629,7 +14806,7 @@
                 // Assemble structured export
                 const structured = {
                     meta: {
-                        version: '4.4.1',
+                        version: '4.5.0',
                         timestamp: new Date().toISOString(),
                         localTimestamp: new Date().toLocaleString(),
                         analysisWindow: config?.analysisWindow || 7,
@@ -14802,6 +14979,8 @@
                     sleepModeObserved: (Array.isArray(analysisResults?.nightscoutData?.deviceStatus) && analysisResults.nightscoutData.deviceStatus.length) ? buildSleepModeObserved(analysisResults.nightscoutData.deviceStatus, { asOf: analysisResults.nightscoutData.fetchedAt ?? null }) : UNAVAILABLE('sleepModeObserved'),
                     // DEF-314: the loop's binding limits and amplifiers, per hour and per episode. Both emitters.
                     constraintBinding: (Array.isArray(analysisResults?.nightscoutData?.deviceStatus) && analysisResults.nightscoutData.deviceStatus.length) ? buildConstraintBinding(analysisResults.nightscoutData, { asOf: analysisResults.nightscoutData.fetchedAt, analysisWindowDays: config.basalSignalWindow || 7 }) : UNAVAILABLE('constraintBinding'),
+                    kpiInputs: (Array.isArray(analysisResults?.nightscoutData?.glucose) && analysisResults.nightscoutData.glucose.length) ? buildKpiInputs(analysisResults.nightscoutData) : UNAVAILABLE('kpiInputs'),
+                    dayTypeOutcomes: (Array.isArray(analysisResults?.nightscoutData?.glucose) && analysisResults.nightscoutData.glucose.length) ? buildDayTypeOutcomes(analysisResults.nightscoutData) : UNAVAILABLE('dayTypeOutcomes'),
                     appliedBasalDelta: hMeta.historyAvailable ? computeAppliedBasalDelta(cachedHistory, schedules?.basal, analysisResults?.nightscoutData?.fetchedAt ?? null) : UNAVAILABLE('appliedBasalDelta'),
                     // v3.5.91: run-time IOB vs the pill — verification aid, no consumer
                     currentIOB: currentIOBDiagnostic(analysisResults?.nightscoutData?.deviceStatus, ledgerParseTime(analysisResults?.nightscoutData?.fetchedAt) || new Date()),
@@ -16890,6 +17069,7 @@
                 const glucoseDateFilter   = `&find[dateString][$gte]=${fetchStartISO}`;
                 const createdAtDateFilter = `&find[created_at][$gte]=${fetchStartISO}`;
                 // [FETCH-WINDOW-END]
+                const longStart = new Date(fetchStartDate.getFullYear(), fetchStartDate.getMonth(), fetchStartDate.getDate() + Math.max(maxDays, agpDays) + 1 - LONG_HORIZON_DAYS, 0, 0, 0, 0);
                 
                 try {
                     // Fetch glucose with date filter to ensure full history
@@ -16944,6 +17124,47 @@
                         }
                     } else {
                         console.warn('Profile fetch failed (non-fatal):', profileRes.status);
+                    }
+                    
+                    // DEF-329 (v4.5.0): the older segment the analysis fetch does not hold, for the weekly review's 14- and 28-day
+                    // figures. Kept apart from the arrays above, and never fatal: tonight's decisions do not read it.
+                    const longStartISO = longStart.toISOString();
+                    const longHorizon = { startISO: longStartISO, endISO: fetchStartISO, glucose: [], treatments: [], counts: { glucose: 0, treatments: 0 },
+                                          truncated: { glucose: false, treatments: false }, error: null, skipped: null };
+                    if (longStart >= fetchStartDate) {
+                        longHorizon.skipped = 'analysis fetch already covers the horizon';
+                    } else {
+                        const segmentDays = Math.ceil((fetchStartDate - longStart) / 86400000);
+                        const segmentGet = async (collection, url, segmentCount) => {
+                            try {
+                                const res = await fetch(url, { headers });
+                                if (!res.ok) return { failed: collection + ': ' + res.status };
+                                const body = await res.json();
+                                if (!Array.isArray(body)) throw new Error('reply is not an array');
+                                return { records: body, truncated: body.length >= segmentCount };
+                            } catch (e) {
+                                return { failed: collection + ': ' + e.message };
+                            }
+                        };
+                        const segGlucose = await segmentGet('glucose', `${baseUrl}/api/v1/entries/sgv.json?count=${segmentDays * 800}&find[dateString][$gte]=${longStartISO}&find[dateString][$lt]=${fetchStartISO}${authParam}`, segmentDays * 800);
+                        const segTreatments = await segmentGet('treatments', `${baseUrl}/api/v1/treatments.json?count=${segmentDays * 1600}&find[created_at][$gte]=${longStartISO}&find[created_at][$lt]=${fetchStartISO}${authParam}`, segmentDays * 1600);
+                        const segmentFailure = segGlucose.failed || segTreatments.failed || null;
+                        if (segmentFailure) {
+                            console.warn('Long-horizon segment fetch failed (non-fatal):', segmentFailure);
+                            longHorizon.error = segmentFailure;
+                        } else {
+                            const seenSegmentMinutes = new Set();
+                            longHorizon.glucose = segGlucose.records.filter(r => {
+                                if (!r || !r.dateString) return true;
+                                const minuteKey = r.dateString.substring(0, 16);
+                                if (seenSegmentMinutes.has(minuteKey)) return false;
+                                seenSegmentMinutes.add(minuteKey);
+                                return true;
+                            });
+                            longHorizon.treatments = segTreatments.records;
+                            longHorizon.counts = { glucose: longHorizon.glucose.length, treatments: longHorizon.treatments.length };
+                            longHorizon.truncated = { glucose: segGlucose.truncated, treatments: segTreatments.truncated };
+                        }
                     }
                     
                     // Process treatments
@@ -17007,6 +17228,7 @@
                     // DEF-273 (v4.2.1): the chunk telemetry rides with the data; the DEF-189 return line itself is unchanged.
                     const fetched = { glucose: dedupedGlucose, treatments, deviceStatus: dedupedDeviceStatus, profile, profiles, fetchedAt: new Date().toISOString() };
                     fetched.deviceStatusFetch = deviceStatusFetch;
+                    fetched.longHorizon = longHorizon;
                     return fetched;
                     
                 } catch (err) {
@@ -19267,7 +19489,8 @@
                                 localCapturedAt: new Date().toLocaleString(), timezoneOffsetMin: new Date().getTimezoneOffset(),
                                 analysisWindowDays: basalSignalWindow || 7 },
                         nightscoutData: { glucose: nd.glucose || [], treatments: nd.treatments || [], deviceStatus: nd.deviceStatus || [], profile: nd.profile ?? null,
-                                          profiles: nd.profiles ?? null },   // DEF-251: the replay needs the history, not just the live document
+                                          profiles: nd.profiles ?? null,   // DEF-251: the replay needs the history, not just the live document
+                                          longHorizon: nd.longHorizon ?? null },
                         history: Array.isArray(cachedSheetsEntries) ? cachedSheetsEntries : null,
                         config: { basalSignalWindow: basalSignalWindow ?? null, targetBG: CONFIG.targetBG ?? null, pumpIncrement: CONFIG.pumpIncrement ?? null }
                     };
@@ -20161,7 +20384,7 @@
                                     <h1 className="text-2xl font-bold text-white mb-1">
                                         Daily Insulin Settings Review
                                     </h1>
-                                    <p className="text-gray-400 text-sm">v4.4.1 — a carb entry with a paired meal bolus of at least 0.35 of its plan is never a rescue (DEF-319) · on the v4.4.0 package (DEF-304, 305, 306, 307, 310, 311, 312, 314, 315, 316)</p>
+                                    <p className="text-gray-400 text-sm">v4.5.0 — KPI inputs over 14 and 28 complete days and outcomes by type of day, from a 28-day long-horizon fetch (DEF-329, DEF-330) · on v4.4.1 (DEF-319)</p>
                                     {/* [DS-FETCH-SCREEN-START] DEF-273 (v4.2.1): the devicestatus fetch, chunk by chunk, where the owner can see it. */}
                                     {analysisResults?.nightscoutData?.deviceStatusFetch && (
                                         <p className="text-gray-500 text-xs mt-1">

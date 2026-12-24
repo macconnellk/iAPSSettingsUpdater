@@ -116,7 +116,9 @@ const readToken = (env, tokenFile) => {
 // A Nightscout stand-in over a raw_fetch file: honours find[<field>][$gte] / [$lt] and count, newest first, as the replay harness does.
 const makeFixtureFetch = (fixture) => async (url) => {
     const u = String(url);
-    const body = u.includes('entries/sgv') ? fixture.glucose : u.includes('treatments') ? fixture.treatments : u.includes('devicestatus') ? fixture.deviceStatus
+    const segment = u.includes('[$lt]') && (u.includes('entries/sgv') || u.includes('treatments'));
+    const body = segment ? ((u.includes('entries/sgv') ? fixture.longHorizon?.glucose : fixture.longHorizon?.treatments) || [])
+        : u.includes('entries/sgv') ? fixture.glucose : u.includes('treatments') ? fixture.treatments : u.includes('devicestatus') ? fixture.deviceStatus
         : u.includes('profile') ? (Array.isArray(fixture.profiles) && fixture.profiles.length ? fixture.profiles : [fixture.profile]) : [];
     const q = (name) => { const m = u.match(new RegExp(name.replace(/[\[\]$]/g, '\\$&') + '=([^&]+)')); return m ? decodeURIComponent(m[1]) : null; };
     const field = /devicestatus|treatments/.test(u) ? 'created_at' : /entries\/sgv/.test(u) ? 'dateString' : null;
@@ -133,7 +135,7 @@ const makeFixtureFetch = (fixture) => async (url) => {
     return { ok: true, status: 200, json: async () => out, text: async () => JSON.stringify(out) };
 };
 const fixtureOfRaw = (raw) => ({ glucose: raw.nightscoutData.glucose, treatments: raw.nightscoutData.treatments, deviceStatus: raw.nightscoutData.deviceStatus,
-    profile: raw.nightscoutData.profile, profiles: raw.nightscoutData.profiles || null, sheets: { success: true, entries: raw.history || [], total: (raw.history || []).length } });
+    profile: raw.nightscoutData.profile, profiles: raw.nightscoutData.profiles || null, longHorizon: raw.nightscoutData.longHorizon || null, sheets: { success: true, entries: raw.history || [], total: (raw.history || []).length } });
 
 const loadBuild = (htmlPath, sandbox) => {
     const html = fs.readFileSync(htmlPath, 'utf8');
