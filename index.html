@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Daily Insulin Settings Review v4.5.0</title>
+    <title>Daily Insulin Settings Review v4.7.0</title>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
@@ -3048,6 +3048,7 @@
         // becomes COB and enters the meal plan. Owner rule (Dec 9, confirmed Dec 18): BG < 70 shortly before the entry, or the
         // Hypo Treatment preset running. 20 min = four CGM readings at the 5-min cadence plus the treat-then-log delay.
         const RESCUE_LOOKBACK_MIN = 20;
+        const ENTRY_BG_MAX_AGE_MIN = 15;
         const RESCUE_PRESET_NAMES = ['Hypo Treatment', 'Hypo Treatment Plus'];
         // DEF-319: a rescue isn't bolused; a meal is. A bolused breakfast 18 min after a single low reading (Dec 21) read as the low's
         // treatment, so an entry whose paired meal bolus covers a real share of its own plan is never a rescue, on either arm. On the
@@ -3382,6 +3383,19 @@
                          armFired: byBg || byPreset, wouldHaveQualified: (byBg || byPreset) && bolusGuard, pairedBolusTime: pairedBolus != null ? new Date(pairedBolus.created_at).toISOString() : null,
                          pairedBolusShareOfPlan: share === null ? null : Math.round(share * 100) / 100, guardNoCr: (byBg || byPreset) && pairedBolus != null && !crUsable };
             };
+            const r2 = (x) => Number.isFinite(x) ? Math.round(x * 100) / 100 : null;
+            const entryStateOf = (entry, bolus, crEntry, rescue) => {
+                const at = new Date(entry.created_at), atMs = at.getTime();
+                let bg = null, bgMs = null;
+                glucose.forEach(r => { if (!r || !Number.isFinite(r.sgv)) return; const t = new Date(r.dateString).getTime(); if (t <= atMs && t >= atMs - ENTRY_BG_MAX_AGE_MIN * 60000 && (bgMs === null || t > bgMs)) { bg = r.sgv; bgMs = t; } });
+                const rec = findDeviceStatusAt(deviceStatus, at, { direction: 'before' });
+                const cr = crEntry && crEntry.value > 0 ? crEntry.value : null;
+                return { time: at.toISOString(), grams: entry.carbs, rescue, bg, bgAgeMin: bgMs === null ? null : Math.round((atMs - bgMs) / 60000),
+                         iobNet: rec ? r2(extractIOB(rec)) : null, iobBolus: rec ? r2(extractBolusIOB(rec)) : null, cobBefore: rec ? r2(extractCOB(rec).value) : null,
+                         recordAgeMin: rec ? Math.round((atMs - ledgerStatusMs(rec)) / 60000) : null,
+                         cr, plannedUnits: cr === null ? null : r2(entry.carbs / cr), bolusUnits: bolus ? bolus.insulin : null,
+                         bolusAfterMin: bolus ? Math.round((new Date(bolus.created_at).getTime() - atMs) / 60000) : null };
+            };
             let rescueEntries = 0, rescuePresetUnknownEntries = 0, rescueBolusGuardedEntries = 0, rescueGuardNoCr = 0;
             const mealEpisodes = governing.map(g => {
                 const episode = ledgerMealEpisode(g, treatments, deviceStatus);
@@ -3407,6 +3421,7 @@
                     openAtFetch: (p.horizon && Number.isFinite(asOfMs)) ? new Date(p.horizon.toISO).getTime() > asOfMs : null,
                     presetAtFirstEntry: { percent: p.presetAtFirstEntry?.percent ?? null, preset: p.presetAtFirstEntry?.preset ?? null },
                     iobAtFirstEntryNet: p.iobAtFirstEntry ? p.iobAtFirstEntry.net : null,
+                    entryStates: episode.map((c, i) => entryStateOf(c, pairs[i].bolus, crEntries[i], read[i].r.rescue)),
                     ...(p.expectedUnits === null ? { note: p.note } : {}),
                     ledgerEvents: [], ledgerEventsMidEpisode: [] };
                 return { record, episode };
@@ -3572,16 +3587,37 @@
             // (Sep 16 04:13: 67 on the CGM, 95 on the meter). Every clause and constant is the
             // detector's own; nothing here is a new number, and no gate reads it. A CGM gap can
             // counterfeit `isolated`, so the gaps around the event are counted beside it.
-            const lowShape = (e) => {
+            const lowShape = (e, isoMax = 70) => {
                 const lowTime = new Date(e.time); const lowMs = lowTime.getTime();
                 const rapidRecovery = glucose.some(r => { const m = (new Date(r.dateString).getTime() - lowMs) / 60000; return m > 0 && m <= 20 && r.sgv > 90; });
-                const isolated = !glucose.some(r => { const m = Math.abs(new Date(r.dateString).getTime() - lowMs) / 60000; return m > 5 && m <= 45 && r.sgv <= 70 && r.dateString !== e.time; });
+                const isolated = !glucose.some(r => { const m = Math.abs(new Date(r.dateString).getTime() - lowMs) / 60000; return m > 5 && m <= 45 && r.sgv <= isoMax && r.dateString !== e.time; });
                 const near = glucose.filter(r => Math.abs(new Date(r.dateString).getTime() - lowMs) <= 45 * 60000).map(r => new Date(r.dateString).getTime()).sort((a, b) => a - b);
                 let gapsNearEvent = 0; for (let i = 1; i < near.length; i++) if (near[i] - near[i - 1] > 7.5 * 60000) gapsNearEvent++;
-                const shapeFlagged = rapidRecovery && isolated && gapsNearEvent === 0;
-                return { rapidRecovery, isolated, gapsNearEvent, readingsNearEvent: near.length, shapeFlagged };
+                const treatFromMs = new Date(e.readings[0].dateString).getTime() - RESCUE_LOOKBACK_MIN * 60000, treatToMs = lowMs + 20 * 60000;
+                const carbsNear = (nightscoutData?.treatments || []).some(t => { if (!t || !t.created_at || !Number.isFinite(t.carbs) || !(t.carbs > 0)) return false;
+                    const at = new Date(t.created_at).getTime(); return at >= treatFromMs && at <= treatToMs; });
+                const presetNear = (safetyOverride._episodes || []).some(ep => RESCUE_PRESET_NAMES.includes(ep.preset) && ep.startMs <= treatToMs && (ep.endMs === null || ep.endMs >= treatFromMs));
+                const treatedNearEvent = carbsNear || presetNear;
+                const treatedBy = carbsNear && presetNear ? 'both' : carbsNear ? 'carbs' : presetNear ? 'preset' : null;
+                const shapeFlagged = rapidRecovery && isolated && gapsNearEvent === 0 && !treatedNearEvent;
+                return { rapidRecovery, isolated, gapsNearEvent, readingsNearEvent: near.length, treatedNearEvent, treatedBy, shapeFlagged };
             };
-            const LOW_SHAPE_RULE = 'shapeFlagged = rapidRecovery (a reading > 90 within 20 min after the low) && isolated (no reading ≤ 70 between 5 and 45 min of it) && gapsNearEvent === 0 (no interval > 7.5 min in ±45 min); no nadir threshold (DEF-232) — declared only, no gate reads it';
+            const LOW_SHAPE_RULE = 'shapeFlagged = rapidRecovery (a reading > 90 within 20 min after the low) && isolated (no reading ≤ 70 between 5 and 45 min of it) && gapsNearEvent === 0 (no interval > 7.5 min in ±45 min) && !treatedNearEvent (no carb entry > 0 g and no Hypo Treatment / Hypo Treatment Plus override in [first reading − 20 min, nadir + 20 min], DEF-349); no nadir threshold (DEF-232) — declared only, no gate reads it';
+            const NEAR_LOW_SHAPE_RULE = 'nearLowEvents: episodes of readings under 80 (≤ 30-min join, the lowEvents window), none under 70 (those are lowEvents); shape clauses as lowShapeRule, except isolated = no reading ≤ 80 between 5 and 45 min of the nadir (DEF-357) — declared only, no gate, count or rule reads it';
+            const nearLowEvents = (() => { const groups = []; let g = null;
+                glucose.forEach(r => {
+                    const t = new Date(r.dateString).getTime();
+                    if (t < safetyWindow.startMs || t > safetyWindow.endMs) return;
+                    if (!Number.isFinite(r.sgv) || !(r.sgv < 80)) return;
+                    if (g && t - g.lastMs <= 30 * 60000) { g.lastMs = t; g.readings.push(r); if (r.sgv < g.bg) { g.bg = r.sgv; g.time = r.dateString; } }
+                    else { if (g) groups.push(g); g = { time: r.dateString, bg: r.sgv, lastMs: t, readings: [r] }; }
+                });
+                if (g) groups.push(g);
+                return groups.filter(ev => !ev.readings.some(r => r.sgv < CONFIG.lowThreshold)).map(ev => { const shape = lowShape(ev, 80);
+                    return { time: new Date(ev.time).toISOString(), bg: ev.bg, hour: new Date(ev.time).getHours(),
+                             startTime: new Date(ev.readings[0].dateString).toISOString(), endTime: new Date(ev.readings[ev.readings.length - 1].dateString).toISOString(), readingsInEvent: ev.readings.length,
+                             rapidRecovery: shape.rapidRecovery, isolated: shape.isolated, gapsNearEvent: shape.gapsNearEvent, readingsNearEvent: shape.readingsNearEvent,
+                             treatedNearEvent: shape.treatedNearEvent, treatedBy: shape.treatedBy, shapeFlagged: shape.shapeFlagged }; }); })();
             // DEF-241 (v4.1.0): every low event names the blocks that could have produced it, not
             // just the three that reached the ledger. Rule 1 joins hourly low mass to a parameter's
             // own clock span, and a completion crash lands in the NEXT block's span — by the letter
@@ -3627,7 +3663,7 @@
                 windowStartMs: safetyWindow.startMs, windowEndMs: safetyWindow.endMs, historyRows, asOf: safetyAsOf });
             const lows = lowEvents.map((e, ei) => { const rec = findDeviceStatusAt(nightscoutData?.deviceStatus || [], new Date(e.time), { direction: 'before' }); const shape = lowShape(e);
                 return { time: new Date(e.time).toISOString(), bg: e.bg, hour: new Date(e.time).getHours(), netIob: rec ? extractIOB(rec) : null, basalIob: rec ? extractBasalIOB(rec) : null, treatmentCarbsImputed: null,
-                         rapidRecovery: shape.rapidRecovery, isolated: shape.isolated, gapsNearEvent: shape.gapsNearEvent, readingsNearEvent: shape.readingsNearEvent, shapeFlagged: shape.shapeFlagged, readingsInEvent: e.readings.length,
+                         rapidRecovery: shape.rapidRecovery, isolated: shape.isolated, gapsNearEvent: shape.gapsNearEvent, readingsNearEvent: shape.readingsNearEvent, treatedNearEvent: shape.treatedNearEvent, treatedBy: shape.treatedBy, shapeFlagged: shape.shapeFlagged, readingsInEvent: e.readings.length,
                          runs: e.runs.map((run, ri) => { const rs = runSummary(run);
                              return { ...rs, inSleepWindow: inSleepWindow(new Date(rs.nadirTime).getTime(), sfSleepWin), subFiftyFour: rs.nadirBg < 54,
                                       ...(refutedBuilt && refutedBuilt.perRun.has(ei + ':' + ri) ? { refuted: refutedBuilt.perRun.get(ei + ':' + ri) } : {}) }; }),
@@ -3719,7 +3755,7 @@
             const hourlyLowMassReadings = hourlyLowMass.reduce((a, h) => a + Math.round(((h.lowPct || 0) / 100) * (h.readings || 0)), 0);
             // DEF-269 (v4.1.6): hourly autoISF exposure over the same pinned window as lowEvents.
             const autoISFExposure = buildAutoIsfExposure(safetyAutoIsf, safetyWindow.startMs, safetyWindow.endMs);
-            return { hourlyLowMass, autoISFExposure, autoISFExposureBasis: AUTOISF_EXPOSURE_BASIS, parameterSpans, slotAge, recurrence, populationBasis, lowEvents: lows, lowShapeRule: LOW_SHAPE_RULE,
+            return { hourlyLowMass, autoISFExposure, autoISFExposureBasis: AUTOISF_EXPOSURE_BASIS, parameterSpans, slotAge, recurrence, populationBasis, lowEvents: lows, lowShapeRule: LOW_SHAPE_RULE, nearLowEvents, nearLowShapeRule: NEAR_LOW_SHAPE_RULE,
                      rule1Join, rule1JoinRetiredBlocks,
                      rule1JoinRetiredBasis: 'CR blocks an episode named that the CURRENT schedule no longer carries — they have no row above because the rows are the blocks the reviewer edits, and an empty result there would read as clearance (DEF-183)',
                      rule1JoinBasis: 'one row per parameterSpans entry; a low appears under a block when the join v7.2 §1 names puts it there. No exclusions are applied — voids, superseded regimes and fingerstick contradictions are the reviewer\'s, per event. Nothing reads this field (DEF-254).',
@@ -3766,6 +3802,7 @@
         // DEF-305 (rescoped Dec 17): the nightly run is headless, so there is no page to type into. The tool prints every question Turn 1
         // needs, keyed to the low runs and meals of the 24 h before the fetch; a rescue-only record is not asked as a meal (DEF-311).
         const OWNER_LOW_ASKS = ['treatment', 'grams', 'hypoPreset', 'treatedBy', 'fsValue', 'fsTime', 'cgmNote'];
+        const OWNER_SITTING_GAP_MIN = 45, OWNER_LOW_LOOKBACK_DAYS = 7;
         const OWNER_MEAL_ASKS = ['leadMin', 'entryMovedToEatingTime', 'note'];
         const OWNER_QUESTION_TEXT = {
             treatment: 'What treated it (tabs / juice / honey / food / other / none)?',
@@ -3779,26 +3816,47 @@
             entryMovedToEatingTime: 'Were the carbs moved to the eating time?',
             note: 'Anything about this meal (composition, didn\'t finish)?',
             standingApproval: 'Standing calendar approval tonight: yes or no?',
-            notes: 'Your read of the day, in a line or two?'
+            notes: 'Your read of the day, in a line or two?',
+            nightNote: 'Anything unusual that day (food, activity, illness, pod or sensor)?'
         };
-        const buildOwnerQuestions = (lowEvents, mealPlans, fetchedAt) => {
+        const unansweredNights = (historyRows, fetchedAt) => {
+            const none = { nights: [], lastSavedDate: null, lastSavedMs: null }, fetchMs = fetchedAt == null ? NaN : new Date(fetchedAt).getTime();
+            if (!Number.isFinite(fetchMs)) return none;
+            const saved = decisionLogRowsAsOf(historyRows, fetchedAt).rows.filter(x => decisionLogTextOf(x.r).trim().length > 0);
+            if (!saved.length) return none;
+            const sessionKey = gapLocalDateKey(new Date(fetchMs - 6 * 3600000).toISOString()), last = saved[saved.length - 1].key, nights = [];
+            const day = new Date(last + 'T12:00:00'); day.setDate(day.getDate() + 1);
+            for (let k = gapLocalDateKey(day.toISOString()); k < sessionKey; day.setDate(day.getDate() + 1), k = gapLocalDateKey(day.toISOString())) nights.push(k);
+            return { nights: nights.slice(-OWNER_LOW_LOOKBACK_DAYS), lastSavedDate: last, lastSavedMs: new Date(last + 'T20:00:00').getTime() };
+        };
+        const buildOwnerQuestions = (lowEvents, mealPlans, fetchedAt, historyRows = null) => {
             const endMs = fetchedAt == null ? NaN : new Date(fetchedAt).getTime(), startMs = endMs - 24 * 3600000;
             const inWindow = (iso) => { const t = new Date(iso).getTime(); return Number.isFinite(endMs) && Number.isFinite(t) && t >= startMs && t <= endMs; };
             const hhmm = (iso) => { const d = new Date(iso); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+            const monthDay = (iso) => new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+            const unanswered = unansweredNights(historyRows, fetchedAt);
+            const lowStartMs = unanswered.nights.length ? Math.max(Math.min(startMs, unanswered.lastSavedMs), endMs - OWNER_LOW_LOOKBACK_DAYS * 24 * 3600000) : startMs;
+            const inLowWindow = (iso) => { const t = new Date(iso).getTime(); return Number.isFinite(endMs) && Number.isFinite(t) && t >= lowStartMs && t <= endMs; };
             const runs = [];
-            (Array.isArray(lowEvents) ? lowEvents : []).forEach(e => (e.runs || []).forEach((run, ri) => { if (inWindow(run.nadirTime)) runs.push({ e, run, ri }); }));
+            (Array.isArray(lowEvents) ? lowEvents : []).forEach(e => (e.runs || []).forEach((run, ri) => { if (inLowWindow(run.nadirTime)) runs.push({ e, run, ri }); }));
             runs.sort((a, b) => new Date(a.run.nadirTime) - new Date(b.run.nadirTime));
             const windowRecords = (mealPlans?.records || []).filter(r => inWindow(r.firstEntryTime));
-            const meals = windowRecords.filter(r => r.rescueOnly !== true).sort((a, b) => new Date(a.firstEntryTime) - new Date(b.firstEntryTime));
+            const entries = (mealPlans?.records || []).flatMap(r => (r.entryStates || []).map(e => ({ ...e, governingEntryTime: r.governingEntryTime })))
+                .filter(e => e.rescue !== true && inWindow(e.time)).sort((a, b) => new Date(a.time) - new Date(b.time));
+            const meals = [];
+            entries.forEach(e => { const m = meals[meals.length - 1];
+                if (m && new Date(e.time) - new Date(m[m.length - 1].time) < OWNER_SITTING_GAP_MIN * 60000) m.push(e); else meals.push([e]); });
             const items = runs.map((x, i) => ({ key: 'L' + (i + 1), kind: 'low', ref: { eventTime: x.e.time, runIndex: x.ri, nadirTime: x.run.nadirTime },
-                    label: hhmm(x.run.nadirTime) + ' low, nadir ' + x.run.nadirBg + ' (' + hhmm(x.run.startTime) + '–' + hhmm(x.run.endTime) + ', ' + x.run.readings + ' readings)', asks: OWNER_LOW_ASKS.slice() }))
-                .concat(meals.map((r, i) => ({ key: 'M' + (i + 1), kind: 'meal', ref: { firstEntryTime: r.firstEntryTime, governingEntryTime: r.governingEntryTime },
-                    label: hhmm(r.firstEntryTime) + ' meal, ' + r.gramsNonRescue + ' g (' + r.entries + ' entries)', asks: OWNER_MEAL_ASKS.slice() })))
+                    label: (inWindow(x.run.nadirTime) ? '' : monthDay(x.run.nadirTime) + ' ') + hhmm(x.run.nadirTime) + ' low, nadir ' + x.run.nadirBg + ' (' + hhmm(x.run.startTime) + '–' + hhmm(x.run.endTime) + ', ' + x.run.readings + ' readings)', asks: OWNER_LOW_ASKS.slice() }))
+                .concat(meals.map((r, i) => ({ key: 'M' + (i + 1), kind: 'meal', ref: { firstEntryTime: r[0].time, governingEntryTime: r[r.length - 1].governingEntryTime },
+                    label: hhmm(r[0].time) + ' meal, ' + r.reduce((a, e) => a + e.grams, 0) + ' g (' + r.length + ' entries' + (r.length > 1 ? ': ' + r.map(e => hhmm(e.time) + ' ' + e.grams + ' g').join(', ') : '') + ')', asks: OWNER_MEAL_ASKS.slice() })))
+                .concat(unanswered.nights.map((d, i) => ({ key: 'N' + (i + 1), kind: 'unansweredNight', ref: { date: d }, label: monthDay(d + 'T12:00:00') + ', not answered', asks: ['nightNote'] })))
                 .concat([{ key: 'G1', kind: 'standingApproval', ref: null, label: 'tonight', asks: ['standingApproval'] },
                          { key: 'G2', kind: 'notes', ref: null, label: 'the day', asks: ['notes'] }]);
             return { window: { start: Number.isFinite(endMs) ? new Date(startMs).toISOString() : null, end: Number.isFinite(endMs) ? new Date(endMs).toISOString() : null, basis: 'dataFetchedAt − 24 h' },
+                     ...(unanswered.nights.length ? { unanswered: { nights: unanswered.nights, lastSavedDate: unanswered.lastSavedDate, lowsFrom: new Date(lowStartMs).toISOString() } } : {}),
                      items, questionText: { ...OWNER_QUESTION_TEXT },
-                     meta: { lows: runs.length, meals: meals.length, rescueOnlyRecordsSkipped: windowRecords.length - meals.length,
+                     meta: { lows: runs.length, meals: meals.length, rescueOnlyRecordsSkipped: windowRecords.filter(r => r.rescueOnly === true).length,
                              basis: 'questions only; nothing here is an answer or a measurement. Rows come from safetyFacts.lowEvents runs and mealPlans records in the same export (DEF-305, rescoped Dec 17)' } };
         };
         const formatOwnerQuestionsMarkdown = (oq) => {
@@ -3818,7 +3876,7 @@
                 profileBaseFromSchedules((d) => schedulesAt(ctx.profileHistory || [], ctx.schedules, d)));
             // profileLookups is the builder's own tally; it is reported once, in meta.profileHistory.
             const { profileLookups: _sfLookups, ...safetyFactsOut } = safetyFacts;
-            const ownerQuestions = buildOwnerQuestions(safetyFactsOut.lowEvents, mealPlans, ctx.nightscoutData?.fetchedAt ?? null);
+            const ownerQuestions = buildOwnerQuestions(safetyFactsOut.lowEvents, mealPlans, ctx.nightscoutData?.fetchedAt ?? null, ctx.historyRows ?? null);
             const meta = { ...(structured.meta || {}) };
             delete meta.pipelineCensus;
             // DEF-205: the one declared exception to "retained keys byte-identical" — the
@@ -3891,7 +3949,8 @@
                                 'ownerQuestions (window, rows) — DEF-305',
                                 'constraintBinding (window, byHour, episodes) — DEF-314',
                                 'kpiInputs (windows, days, nights, cgmActivePct) — DEF-329',
-                                'dayTypeOutcomes (days, windows) — DEF-330'],
+                                'dayTypeOutcomes (days, windows) — DEF-330',
+                                'safetyFacts.nearLowEvents (the lowEvents window) — DEF-357'],
                 notClockDependent: ['presetCatalog — a stored profile document; no clock is read (v4.2.5)', 'sleepModeObserved — the records\' own timestamps only; asOf marks a night still open at fetch (DEF-282)',
                                     'sleepModeObserved.nights[].hypoEntries and hypoEntryBands — the records\' own timestamps only (DEF-310)',
                                     'presetCatalog presets[].insulinEffect — a stored profile document; no clock is read (DEF-307)',
@@ -14273,7 +14332,7 @@
                 if (primaryBundlesCheck.length === 0 && !hasUrgent && basalRatioOk && tirOk && veryLowOk && !hasSignificantSignals && !hasDivergences) {
                     return atExportBoundary({
                         meta: {
-                            version: '4.5.0',
+                            version: '4.7.0',
                             timestamp: new Date().toISOString(),
                             localTimestamp: new Date().toLocaleString(),
                             analysisWindow: config.basalSignalWindow || 7,
@@ -14806,7 +14865,7 @@
                 // Assemble structured export
                 const structured = {
                     meta: {
-                        version: '4.5.0',
+                        version: '4.7.0',
                         timestamp: new Date().toISOString(),
                         localTimestamp: new Date().toLocaleString(),
                         analysisWindow: config?.analysisWindow || 7,
@@ -20384,7 +20443,7 @@
                                     <h1 className="text-2xl font-bold text-white mb-1">
                                         Daily Insulin Settings Review
                                     </h1>
-                                    <p className="text-gray-400 text-sm">v4.5.0 — KPI inputs over 14 and 28 complete days and outcomes by type of day, from a 28-day long-horizon fetch (DEF-329, DEF-330) · on v4.4.1 (DEF-319)</p>
+                                    <p className="text-gray-400 text-sm">v4.7.0 — treated lows are not shape-flagged; episodes under 80 declared with the same shape</p>
                                     {/* [DS-FETCH-SCREEN-START] DEF-273 (v4.2.1): the devicestatus fetch, chunk by chunk, where the owner can see it. */}
                                     {analysisResults?.nightscoutData?.deviceStatusFetch && (
                                         <p className="text-gray-500 text-xs mt-1">
