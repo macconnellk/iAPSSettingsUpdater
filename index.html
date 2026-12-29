@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Daily Insulin Settings Review v4.7.0</title>
+    <title>Daily Insulin Settings Review v4.11.0</title>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
@@ -3384,6 +3384,10 @@
                          pairedBolusShareOfPlan: share === null ? null : Math.round(share * 100) / 100, guardNoCr: (byBg || byPreset) && pairedBolus != null && !crUsable };
             };
             const r2 = (x) => Number.isFinite(x) ? Math.round(x * 100) / 100 : null;
+            const enteredLateMinOf = (entry) => {
+                const at = new Date(entry.created_at).getTime(), made = entry.creation_date ? new Date(entry.creation_date).getTime() : Number.isFinite(entry.srvCreated) ? entry.srvCreated : NaN;
+                return Number.isFinite(at) && Number.isFinite(made) ? (Math.round((made - at) / 60000) || 0) : null;
+            };
             const entryStateOf = (entry, bolus, crEntry, rescue) => {
                 const at = new Date(entry.created_at), atMs = at.getTime();
                 let bg = null, bgMs = null;
@@ -3394,9 +3398,10 @@
                          iobNet: rec ? r2(extractIOB(rec)) : null, iobBolus: rec ? r2(extractBolusIOB(rec)) : null, cobBefore: rec ? r2(extractCOB(rec).value) : null,
                          recordAgeMin: rec ? Math.round((atMs - ledgerStatusMs(rec)) / 60000) : null,
                          cr, plannedUnits: cr === null ? null : r2(entry.carbs / cr), bolusUnits: bolus ? bolus.insulin : null,
-                         bolusAfterMin: bolus ? Math.round((new Date(bolus.created_at).getTime() - atMs) / 60000) : null };
+                         bolusAfterMin: bolus ? Math.round((new Date(bolus.created_at).getTime() - atMs) / 60000) : null, enteredLateMin: enteredLateMinOf(entry) };
             };
             let rescueEntries = 0, rescuePresetUnknownEntries = 0, rescueBolusGuardedEntries = 0, rescueGuardNoCr = 0;
+            const stateOfBolus = new Map();
             const mealEpisodes = governing.map(g => {
                 const episode = ledgerMealEpisode(g, treatments, deviceStatus);
                 const pairs = ledgerPairMealBoluses(episode, treatments);
@@ -3412,6 +3417,8 @@
                 const episodeGrams = episode.reduce((a, c) => a + c.carbs, 0);
                 const p = ledgerEpisodePlan(episode, pairs, treatments, crS, mealCrAt, deviceStatus, ledgerOverride);
                 const crBlocks = [...new Set(crEntries.map(e => e ? e.time : null).filter(x => x !== null))];
+                const entryStates = episode.map((c, i) => entryStateOf(c, pairs[i].bolus, crEntries[i], read[i].r.rescue));
+                pairs.forEach((x, i) => { if (x.bolus) stateOfBolus.set(x.bolus, entryStates[i]); });
                 const record = { governingEntryTime: new Date(g.created_at).toISOString(), firstEntryTime: new Date(episode[0].created_at).toISOString(), entries: episode.length,
                     grams: episodeGrams, rescue, gramsNonRescue: episodeGrams - rescue.grams, rescueOnly: rescue.entries === episode.length, crBlocks,
                     expectedUnits: p.expectedUnits, deliveredUnits: p.deliveredUnits, deliveredShareOfPlan: p.deliveredShareOfPlan,
@@ -3421,7 +3428,8 @@
                     openAtFetch: (p.horizon && Number.isFinite(asOfMs)) ? new Date(p.horizon.toISO).getTime() > asOfMs : null,
                     presetAtFirstEntry: { percent: p.presetAtFirstEntry?.percent ?? null, preset: p.presetAtFirstEntry?.preset ?? null },
                     iobAtFirstEntryNet: p.iobAtFirstEntry ? p.iobAtFirstEntry.net : null,
-                    entryStates: episode.map((c, i) => entryStateOf(c, pairs[i].bolus, crEntries[i], read[i].r.rescue)),
+                    entryStates,
+                    lateEntries: entryStates.filter(e => e.enteredLateMin !== null && e.enteredLateMin >= LATE_ENTRY_MIN).length,
                     ...(p.expectedUnits === null ? { note: p.note } : {}),
                     ledgerEvents: [], ledgerEventsMidEpisode: [] };
                 return { record, episode };
@@ -3442,9 +3450,25 @@
                 meta: { windowStart: mealWindow.start, windowEnd: mealWindow.end, episodes: mealEpisodes.length, entries: windowEntries.length, profileLookups: mealTally,
                         ledgerEventsUnplaced: { count: unplaced.length, events: unplaced }, ledgerEventsWithoutPlan: withoutPlan,
                         rescueRule: RESCUE_RULE, rescueEntries, rescuePresetUnknownEntries, rescueBolusGuardedEntries, rescueGuardNoCr,
+                        lateEntryRule: LATE_ENTRY_RULE,
                         basis: 'one plan per carb episode in the analysis window, from the same builders as eventLedger[].plan; identical to it where an event exists; declared only, nothing reads it',
-                        asOfBasis: 'dataFetchedAt' } };
+                        asOfBasis: 'dataFetchedAt' },
+                repeatedMaxBolus: buildRepeatedMaxBolus(treatments.filter(t => { const at = t && t.created_at ? new Date(t.created_at).getTime() : NaN; return at >= mealWindow.startMs && at <= mealWindow.endMs; }), stateOfBolus) };
             return { eventLedger: ledger, eventCensus: census, profileLookups: profileTally, mealPlans };
+        };
+        const LATE_ENTRY_MIN = 15;
+        const LATE_ENTRY_RULE = 'entryStates[].enteredLateMin = minutes from the time the entry carries (created_at) to when the phone made the record (creation_date; the server\'s srvCreated where that is missing); positive = logged, or moved, after the time it carries; negative = carries a later time; null = neither timestamp is there. lateEntries = entries at 15 min or more. A late entry\'s bolus was given without it, so pairing, bolusAfterMin, iobNet, cobBefore and deliveredShareOfPlan on that record describe a dose the calculator never saw this entry for; episodes, pairing and plans are unchanged (DEF-342) — declared only, nothing reads it';
+        const REPEATED_MAX_BG_STEP = 10;
+        const REPEATED_MAX_BOLUS_BASIS = 'the largest non-SMB bolus in the analysis window and every bolus of that same size; inputsDiffer = two of them were dosed from a different carb count, CR or BG (10 mg/dL or more apart), each read from the carb entry the bolus pairs with (null: fewer than two pair with one); possibleCeiling = the size repeats on two or more local dates and the inputs differ, which a dose limit such as Max Bolus produces and a calculated dose rarely does. It is a question for the owner, not a finding: the pump\'s and the app\'s limits are not in Nightscout (DEF-334) — declared only, nothing reads it';
+        const buildRepeatedMaxBolus = (treatments, stateOfBolus) => {
+            const all = (treatments || []).filter(t => t && t.created_at && Number.isFinite(t.insulin) && t.insulin > 0 && !(t.eventType && String(t.eventType).includes('SMB')));
+            const units = all.length ? Math.max(...all.map(t => t.insulin)) : null;
+            const boluses = all.filter(t => units - t.insulin < 0.005).sort((a, b) => new Date(a.created_at) - new Date(b.created_at)).map(t => { const e = stateOfBolus.get(t) || null;
+                return { time: new Date(t.created_at).toISOString(), entryTime: e ? e.time : null, grams: e ? e.grams : null, cr: e ? e.cr : null, bg: e ? e.bg : null, plannedUnits: e ? e.plannedUnits : null }; });
+            const dates = new Set(boluses.map(b => getLocalDateString(new Date(b.time)))).size, paired = boluses.filter(b => b.entryTime !== null);
+            const apart = (a, b) => a.grams !== b.grams || (a.cr !== null && b.cr !== null && a.cr !== b.cr) || (a.bg !== null && b.bg !== null && Math.abs(a.bg - b.bg) >= REPEATED_MAX_BG_STEP);
+            const inputsDiffer = paired.length < 2 ? null : paired.some((a, i) => paired.slice(i + 1).some(b => apart(a, b)));
+            return { units, dates, possibleCeiling: dates >= 2 && inputsDiffer === true, inputsDiffer, boluses, basis: REPEATED_MAX_BOLUS_BASIS };
         };
         // [EVENT-LEDGER-END]
         // [SAFETY-FACTS-START] v4.0.0 (§5). No window model: the ingredients, unjoined.
@@ -3506,6 +3530,28 @@
                 });
             };
             const parameterSpans = [...spansOf('basal', schedules?.basal), ...spansOf('cr', schedules?.cr), ...spansOf('isf', schedules?.isf)];
+            // DEF-365: the sheet's lastChanged can be a day late, and a review counted nights on a setting from it.
+            // valueSince is the phone's own upload time; these count the whole runs of the block since then, by local
+            // calendar day, so a clock change neither drops nor doubles a run. Declared only.
+            const SLOT_AGE_RUNS_BASIS = 'slotAge[].profileBasis: valueSince = when the phone uploaded the profile that first carried this value at this block time; fullRuns = times the whole block has since started and ended by the fetch; enteredMidBlock = the value arrived inside a run of the block, which is not counted; valueSinceIsFloor = the oldest profile document read already carried it, so valueSince and fullRuns are minimums. lastChanged is the sheet row\'s date and can be a day late (DEF-365) — declared only, no gate reads it';
+            const runsFetchMs = safetyAsOf == null ? NaN : new Date(safetyAsOf).getTime();
+            const blockRunsSince = (time, nextTime, sinceMs) => {
+                const endMs = Number.isFinite(runsFetchMs) ? safetyWindow.endMs : NaN;
+                if (!Number.isFinite(sinceMs) || !Number.isFinite(endMs)) return { fullRuns: null, enteredMidBlock: null };
+                const [sh, sm] = time.split(':').map(Number), [eh, em] = nextTime.split(':').map(Number);
+                if (![sh, sm, eh, em].every(Number.isFinite)) return { fullRuns: null, enteredMidBlock: null };
+                const endsNextDay = eh * 60 + em <= sh * 60 + sm ? 1 : 0;
+                const since = new Date(sinceMs);
+                let fullRuns = 0, enteredMidBlock = false;
+                for (let d = -1; ; d++) {
+                    const from = new Date(since.getFullYear(), since.getMonth(), since.getDate() + d, sh, sm).getTime();
+                    if (from > endMs) break;
+                    const to = new Date(since.getFullYear(), since.getMonth(), since.getDate() + d + endsNextDay, eh, em).getTime();
+                    if (from >= sinceMs && to <= endMs) fullRuns++;
+                    if (from < sinceMs && sinceMs < to) enteredMidBlock = true;
+                }
+                return { fullRuns, enteredMidBlock };
+            };
             const slotAge = parameterSpans.map(sp => {
                 const changes = ChangeRecord.getChangesForSlot(sp.parameter, sp.time);
                 const last = changes.length ? changes[changes.length - 1] : null;
@@ -3528,7 +3574,7 @@
                     }
                     if (!since) return null;
                     const days = Number.isFinite(since.startMs) ? Math.floor(((safetyWindow.endMs) - since.startMs) / 86400000) : null;
-                    return { valueSince: since.startDate, daysSince: days };
+                    return { valueSince: since.startDate, daysSince: days, ...blockRunsSince(sp.time, sp.nextEntryTime, since.startMs), valueSinceIsFloor: since === profileHistory[0] };
                 })();
                 return { parameter: sp.parameter, scheduleTime: sp.time, currentValue: sp.value, lastChanged: last ? last.date : null,
                          daysSince: ChangeRecord.daysSinceChange(sp.parameter, sp.time, safetyAsOf),
@@ -3602,6 +3648,14 @@
                 const shapeFlagged = rapidRecovery && isolated && gapsNearEvent === 0 && !treatedNearEvent;
                 return { rapidRecovery, isolated, gapsNearEvent, readingsNearEvent: near.length, treatedNearEvent, treatedBy, shapeFlagged };
             };
+            const suddenDropOf = (e, netIob, treatedNearEvent) => {
+                const lowMs = new Date(e.time).getTime(), at = (r) => new Date(r.dateString).getTime(), top = (from, to) => { const v = glucose.filter(r => Number.isFinite(r.sgv) && at(r) >= from && at(r) <= to && at(r) !== lowMs).map(r => r.sgv); return v.length ? Math.max(...v) : null; };
+                const before = top(lowMs - SUDDEN_DROP.windowBeforeMin * 60000, lowMs), after = top(lowMs, lowMs + SUDDEN_DROP.windowAfterMin * 60000);
+                const fallMgdl = before === null ? null : before - e.bg, reboundMgdl = after === null ? null : after - e.bg;
+                const spanMin = Math.round((at(e.readings[e.readings.length - 1]) - at(e.readings[0])) / 60000);
+                const known = fallMgdl !== null && reboundMgdl !== null && Number.isFinite(netIob);
+                return { fallMgdl, reboundMgdl, spanMin, possibleSensorLow: known ? fallMgdl >= SUDDEN_DROP.minMgdl && reboundMgdl >= SUDDEN_DROP.minMgdl && spanMin <= SUDDEN_DROP.maxSpanMin && netIob <= SUDDEN_DROP.maxNetIob && !treatedNearEvent : null };
+            };
             const LOW_SHAPE_RULE = 'shapeFlagged = rapidRecovery (a reading > 90 within 20 min after the low) && isolated (no reading ≤ 70 between 5 and 45 min of it) && gapsNearEvent === 0 (no interval > 7.5 min in ±45 min) && !treatedNearEvent (no carb entry > 0 g and no Hypo Treatment / Hypo Treatment Plus override in [first reading − 20 min, nadir + 20 min], DEF-349); no nadir threshold (DEF-232) — declared only, no gate reads it';
             const NEAR_LOW_SHAPE_RULE = 'nearLowEvents: episodes of readings under 80 (≤ 30-min join, the lowEvents window), none under 70 (those are lowEvents); shape clauses as lowShapeRule, except isolated = no reading ≤ 80 between 5 and 45 min of the nadir (DEF-357) — declared only, no gate, count or rule reads it';
             const nearLowEvents = (() => { const groups = []; let g = null;
@@ -3663,10 +3717,11 @@
                 windowStartMs: safetyWindow.startMs, windowEndMs: safetyWindow.endMs, historyRows, asOf: safetyAsOf });
             const lows = lowEvents.map((e, ei) => { const rec = findDeviceStatusAt(nightscoutData?.deviceStatus || [], new Date(e.time), { direction: 'before' }); const shape = lowShape(e);
                 return { time: new Date(e.time).toISOString(), bg: e.bg, hour: new Date(e.time).getHours(), netIob: rec ? extractIOB(rec) : null, basalIob: rec ? extractBasalIOB(rec) : null, treatmentCarbsImputed: null,
-                         rapidRecovery: shape.rapidRecovery, isolated: shape.isolated, gapsNearEvent: shape.gapsNearEvent, readingsNearEvent: shape.readingsNearEvent, treatedNearEvent: shape.treatedNearEvent, treatedBy: shape.treatedBy, shapeFlagged: shape.shapeFlagged, readingsInEvent: e.readings.length,
+                         rapidRecovery: shape.rapidRecovery, isolated: shape.isolated, gapsNearEvent: shape.gapsNearEvent, readingsNearEvent: shape.readingsNearEvent, treatedNearEvent: shape.treatedNearEvent, treatedBy: shape.treatedBy, shapeFlagged: shape.shapeFlagged, suddenDrop: suddenDropOf(e, rec ? extractIOB(rec) : null, shape.treatedNearEvent), readingsInEvent: e.readings.length,
                          runs: e.runs.map((run, ri) => { const rs = runSummary(run);
                              return { ...rs, inSleepWindow: inSleepWindow(new Date(rs.nadirTime).getTime(), sfSleepWin), subFiftyFour: rs.nadirBg < 54,
-                                      ...(refutedBuilt && refutedBuilt.perRun.has(ei + ':' + ri) ? { refuted: refutedBuilt.perRun.get(ei + ':' + ri) } : {}) }; }),
+                                      ...(refutedBuilt && refutedBuilt.perRun.has(ei + ':' + ri) ? { refuted: refutedBuilt.perRun.get(ei + ':' + ri) } : {}),
+                                      nearestMeter: refutedBuilt ? (refutedBuilt.nearestMeter.get(ei + ':' + ri) ?? null) : null }; }),
                          overrideAtEvent: overrideAtTime(safetyOverride, new Date(e.time)),
                          autoISFAtEvent: autoISFAtTime(safetyAutoIsf, nightscoutData?.deviceStatus || [], sfTreatments, new Date(e.time)),   // DEF-269
                          podAgeHours: deviceAgeHoursAt(sfTreatments, 'pod', new Date(e.time).getTime()),
@@ -3755,16 +3810,45 @@
             const hourlyLowMassReadings = hourlyLowMass.reduce((a, h) => a + Math.round(((h.lowPct || 0) / 100) * (h.readings || 0)), 0);
             // DEF-269 (v4.1.6): hourly autoISF exposure over the same pinned window as lowEvents.
             const autoISFExposure = buildAutoIsfExposure(safetyAutoIsf, safetyWindow.startMs, safetyWindow.endMs);
-            return { hourlyLowMass, autoISFExposure, autoISFExposureBasis: AUTOISF_EXPOSURE_BASIS, parameterSpans, slotAge, recurrence, populationBasis, lowEvents: lows, lowShapeRule: LOW_SHAPE_RULE, nearLowEvents, nearLowShapeRule: NEAR_LOW_SHAPE_RULE,
+            const overnightCgmGaps = buildOvernightCgmGaps(nightscoutData?.glucose, safetyWindow.startMs, safetyWindow.endMs);
+            return { hourlyLowMass, autoISFExposure, autoISFExposureBasis: AUTOISF_EXPOSURE_BASIS, parameterSpans, slotAge, recurrence, populationBasis, lowEvents: lows, lowShapeRule: LOW_SHAPE_RULE, nearLowEvents, nearLowShapeRule: NEAR_LOW_SHAPE_RULE, nearestMeterBasis: NEAREST_METER_BASIS, suddenDropRule: SUDDEN_DROP_RULE,
                      rule1Join, rule1JoinRetiredBlocks,
                      rule1JoinRetiredBasis: 'CR blocks an episode named that the CURRENT schedule no longer carries — they have no row above because the rows are the blocks the reviewer edits, and an empty result there would read as clearance (DEF-183)',
                      rule1JoinBasis: 'one row per parameterSpans entry; a low appears under a block when the join v7.2 §1 names puts it there. No exclusions are applied — voids, superseded regimes and fingerstick contradictions are the reviewer\'s, per event. Nothing reads this field (DEF-254).',
                      lowEventsWindow: { start: safetyWindow.start, end: safetyWindow.end, days: safetyWindow.days, basis: 'analysisWindow (DEF-258) — ' + safetyWindow.basis },
                      lowEventsCoverLowMass: { lowEventReadings, hourlyLowMassReadings, equal: lowEventReadings === hourlyLowMassReadings },
-                     sleepWindowLowRuns,
+                     sleepWindowLowRuns, overnightCgmGaps,
+                     slotAgeRunsBasis: SLOT_AGE_RUNS_BASIS,
                      refuted: refutedUnavailable || refutedBuilt.out,
                      profileLookups: safetyProfileTally,
                      note: 'ingredients only — no forward-risk window is precomputed for any parameter; the reviewer applies the lag they will defend' };
+        };
+        const SUDDEN_DROP = { minMgdl: 20, windowBeforeMin: 15, windowAfterMin: 20, maxSpanMin: 20, maxNetIob: 0.5 };
+        const SUDDEN_DROP_RULE = 'lowEvents[].suddenDrop: fallMgdl = highest reading in the 15 min before the nadir − nadir; reboundMgdl = highest reading in the 20 min after it − nadir; spanMin = first to last reading under 70; possibleSensorLow = fall ≥ 20 and rebound ≥ 20 and span ≤ 20 min and net IOB at the low ≤ 0.5 U and not treatedNearEvent (null when a reading or the IOB is missing). It asks for a meter. It never refutes, excludes or uncounts a low: only a meter does (DEF-333) — no gate, count or rule reads it';
+        const OVERNIGHT_GAP_MIN = 60;
+        const OVERNIGHT_CGM_GAP_BASIS = 'stretches of 60 min or more between two CGM readings (or from the last reading to the fetch: to null, openAtFetch true) that overlap 22:00 to 06:00 local; one row per night, keyed by the evening\'s date; minutes = the whole stretch, overnightMinutes = the part inside that night. No reading in the gap is not no low: figures for those hours come from the other nights (DEF-347) — declared only, nothing reads it';
+        const buildOvernightCgmGaps = (glucose, startMs, endMs) => {
+            const at = (glucose || []).filter(r => r && r.dateString && Number.isFinite(r.sgv)).map(r => new Date(r.dateString).getTime()).filter(t => Number.isFinite(t) && t <= endMs).sort((a, b) => a - b);
+            if (!at.length) return { gaps: null, reason: 'no CGM readings', basis: OVERNIGHT_CGM_GAP_BASIS };
+            const gaps = [];
+            at.concat([endMs]).forEach((to, i, all) => {
+                if (i === 0) return;
+                const from = all[i - 1]; if (to - from < OVERNIGHT_GAP_MIN * 60000 || to <= startMs) return;
+                const day = new Date(from); day.setHours(12, 0, 0, 0); day.setDate(day.getDate() - 1);
+                for (; day.getTime() < to; day.setDate(day.getDate() + 1)) {
+                    const a = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 22).getTime(), b = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1, 6).getTime();
+                    const inside = Math.min(b, to) - Math.max(a, from); if (inside <= 0) continue;
+                    const open = i === all.length - 1;
+                    gaps.push({ night: getLocalDateString(day), from: new Date(from).toISOString(), to: open ? null : new Date(to).toISOString(), minutes: Math.round((to - from) / 60000), overnightMinutes: Math.round(inside / 60000), openAtFetch: open });
+                }
+            });
+            return { gaps, basis: OVERNIGHT_CGM_GAP_BASIS };
+        };
+        const formatOvernightCgmGaps = (o) => {
+            if (!o) return '';
+            const hm = (iso) => { const d = new Date(iso); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+            return '- Overnight CGM gaps of 60 min or more (22:00–06:00): ' + (o.gaps === null ? 'unknown, ' + o.reason
+                : o.gaps.map(g => 'night of ' + g.night + ' ' + hm(g.from) + '–' + (g.to === null ? 'fetch' : hm(g.to)) + ', ' + g.minutes + ' min (' + g.overnightMinutes + ' overnight)').join('; ') || 'none') + '\n';
         };
         // [SAFETY-FACTS-END]
         // [MEASUREMENT-ONLY-START] v4.0.0 (§4). The export boundary. Applied to the finished
@@ -3847,7 +3931,7 @@
             entries.forEach(e => { const m = meals[meals.length - 1];
                 if (m && new Date(e.time) - new Date(m[m.length - 1].time) < OWNER_SITTING_GAP_MIN * 60000) m.push(e); else meals.push([e]); });
             const items = runs.map((x, i) => ({ key: 'L' + (i + 1), kind: 'low', ref: { eventTime: x.e.time, runIndex: x.ri, nadirTime: x.run.nadirTime },
-                    label: (inWindow(x.run.nadirTime) ? '' : monthDay(x.run.nadirTime) + ' ') + hhmm(x.run.nadirTime) + ' low, nadir ' + x.run.nadirBg + ' (' + hhmm(x.run.startTime) + '–' + hhmm(x.run.endTime) + ', ' + x.run.readings + ' readings)', asks: OWNER_LOW_ASKS.slice() }))
+                    label: (inWindow(x.run.nadirTime) ? '' : monthDay(x.run.nadirTime) + ' ') + hhmm(x.run.nadirTime) + ' low, nadir ' + x.run.nadirBg + ' (' + hhmm(x.run.startTime) + '–' + hhmm(x.run.endTime) + ', ' + x.run.readings + ' readings)' + (x.e.suddenDrop?.possibleSensorLow === true ? ' — possible sensor low: fell ' + x.e.suddenDrop.fallMgdl + ' in 15 min, back up ' + x.e.suddenDrop.reboundMgdl + ' in 20 min, little insulin active; it counts as a low unless a meter says otherwise' : ''), asks: OWNER_LOW_ASKS.slice() }))
                 .concat(meals.map((r, i) => ({ key: 'M' + (i + 1), kind: 'meal', ref: { firstEntryTime: r[0].time, governingEntryTime: r[r.length - 1].governingEntryTime },
                     label: hhmm(r[0].time) + ' meal, ' + r.reduce((a, e) => a + e.grams, 0) + ' g (' + r.length + ' entries' + (r.length > 1 ? ': ' + r.map(e => hhmm(e.time) + ' ' + e.grams + ' g').join(', ') : '') + ')', asks: OWNER_MEAL_ASKS.slice() })))
                 .concat(unanswered.nights.map((d, i) => ({ key: 'N' + (i + 1), kind: 'unansweredNight', ref: { date: d }, label: monthDay(d + 'T12:00:00') + ', not answered', asks: ['nightNote'] })))
@@ -3864,6 +3948,17 @@
             return '## Owner questions (Turn 1 asks these, by key)\n\n'
                 + oq.items.map(it => '- **' + it.key + '** ' + it.label + ': ' + (it.asks || []).map(a => oq.questionText?.[a] ?? a).join(' ')).join('\n') + '\n\n';
         };
+        const MONTHLY_TIR_RANGE = '70–160 by day (06:00–22:59), 70–140 at night: calculateAGP\'s range, as the sheet logs tir7d. Not 70–180, so never set beside kpiInputs or a Clarity 70–180 figure';
+        const CURRENT_COB_BASIS = 'the loop\'s own carbs on board on the latest record at or before the fetch, read as cobDecay reads it (path says which key); null with a reason when there is none, and null is not zero (DEF-358) — declared only, nothing reads it';
+        const buildCurrentCob = (nightscoutData) => {
+            const asOfMs = nightscoutData?.fetchedAt == null ? NaN : new Date(nightscoutData.fetchedAt).getTime(), all = nightscoutData?.deviceStatus || [], asOf = Number.isFinite(asOfMs) ? new Date(asOfMs).toISOString() : null;
+            const none = (unavailableReason) => ({ value: null, path: null, recordTime: null, ageMin: null, asOf, unavailableReason, basis: CURRENT_COB_BASIS });
+            if (asOf === null) return none('no_fetch_time'); if (!all.length) return none('no_devicestatus');
+            let best = null; all.forEach(d => { const t = d && d.created_at ? new Date(d.created_at).getTime() : NaN; if (!(t <= asOfMs) || (best && t <= best.t)) return; const cob = extractCOB(d); if (Number.isFinite(cob.value)) best = { t, cob }; });
+            if (!best) return none('no_readable_cob'); const ageMin = Math.round((asOfMs - best.t) / 6000) / 10;
+            return ageMin > CURRENT_COB_MAX_AGE_MIN ? { ...none('no_record_in_window'), recordTime: new Date(best.t).toISOString(), ageMin } : { value: best.cob.value, path: best.cob.source, recordTime: new Date(best.t).toISOString(), ageMin, asOf, unavailableReason: null, basis: CURRENT_COB_BASIS };
+        };
+        const CURRENT_COB_MAX_AGE_MIN = 15;
         const toMeasurementOnlyExport = (structured, ctx) => {
             if (!structured || typeof structured !== 'object') return structured;
             const { eventLedger, eventCensus, profileLookups, mealPlans } = buildEventLedger({ findings: ctx.findings, findingsBasis: ctx.findingsBasis, suppressed: ctx.suppressed, nightscoutData: ctx.nightscoutData, schedules: ctx.schedules, profileHistory: ctx.profileHistory || [], analysisWindowDays: ctx.analysisWindowDays });
@@ -3874,6 +3969,9 @@
             // per event. The walk's working arrays (_rows, _episodes) are internal and never ship.
             const { _rows, _episodes, ...overrideObserved } = buildOverrideObserved(ctx.nightscoutData,
                 profileBaseFromSchedules((d) => schedulesAt(ctx.profileHistory || [], ctx.schedules, d)));
+            const overrideInsulin = buildOverrideInsulin({ _rows, _episodes }, mealPlans);
+            overrideObserved.episodes = overrideObserved.episodes.map((e, i) => ({ ...e, insulinVsBase: overrideInsulin[i] }));
+            overrideObserved.insulinBasis = OVERRIDE_INSULIN_BASIS;
             // profileLookups is the builder's own tally; it is reported once, in meta.profileHistory.
             const { profileLookups: _sfLookups, ...safetyFactsOut } = safetyFacts;
             const ownerQuestions = buildOwnerQuestions(safetyFactsOut.lowEvents, mealPlans, ctx.nightscoutData?.fetchedAt ?? null, ctx.historyRows ?? null);
@@ -3950,7 +4048,12 @@
                                 'constraintBinding (window, byHour, episodes) — DEF-314',
                                 'kpiInputs (windows, days, nights, cgmActivePct) — DEF-329',
                                 'dayTypeOutcomes (days, windows) — DEF-330',
-                                'safetyFacts.nearLowEvents (the lowEvents window) — DEF-357'],
+                                'safetyFacts.nearLowEvents (the lowEvents window) — DEF-357',
+                                'safetyFacts.slotAge[].profileBasis (fullRuns, enteredMidBlock) — DEF-365',
+                                'mealPlans.repeatedMaxBolus (the mealPlans window) — DEF-334',
+                                'safetyFacts.overnightCgmGaps (the lowEvents window, openAtFetch) — DEF-347',
+                                'dayTypeOutcomes.bestWorst and mealResponse (the 28 complete days) — DEF-331, DEF-332',
+                                'dayTypeOutcomes.highDays (days, today, last7) — DEF-382', 'currentCOB (asOf, ageMin) — DEF-358'],
                 notClockDependent: ['presetCatalog — a stored profile document; no clock is read (v4.2.5)', 'sleepModeObserved — the records\' own timestamps only; asOf marks a night still open at fetch (DEF-282)',
                                     'sleepModeObserved.nights[].hypoEntries and hypoEntryBands — the records\' own timestamps only (DEF-310)',
                                     'presetCatalog presets[].insulinEffect — a stored profile document; no clock is read (DEF-307)',
@@ -3973,13 +4076,14 @@
                 basis: 'DEF-247 pinned every derived quantity in this export to dataFetchedAt; the four fields above read the render clock because that is what they measure (DEF-261)'
             };
             meta.eventCensus = eventCensus;
-            const out = { meta };
+            const out = { meta }, currentCob = buildCurrentCob(ctx.nightscoutData);
             Object.keys(structured).forEach(k => {
                 if (k === 'meta' || MEASUREMENT_ONLY_REMOVED_KEYS.includes(k)) return;
                 out[k] = structured[k];
-                if (k === 'signals') { out.eventLedger = eventLedger; out.mealPlans = mealPlans; out.ownerQuestions = ownerQuestions; out.safetyFacts = safetyFactsOut; out.overrideObserved = overrideObserved; }
+                if (k === 'signals') { out.currentCOB = currentCob; out.eventLedger = eventLedger; out.mealPlans = mealPlans; out.ownerQuestions = ownerQuestions; out.safetyFacts = safetyFactsOut; out.overrideObserved = overrideObserved; }
             });
-            if (!('eventLedger' in out)) { out.eventLedger = eventLedger; out.mealPlans = mealPlans; out.ownerQuestions = ownerQuestions; out.safetyFacts = safetyFactsOut; out.overrideObserved = overrideObserved; }
+            if (!('eventLedger' in out)) { out.currentCOB = currentCob; out.eventLedger = eventLedger; out.mealPlans = mealPlans; out.ownerQuestions = ownerQuestions; out.safetyFacts = safetyFactsOut; out.overrideObserved = overrideObserved; }
+            if (Array.isArray(out.monthlyOutcomes)) out.monthlyOutcomes = out.monthlyOutcomes.map(m => ({ ...m, tirRange: MONTHLY_TIR_RANGE }));
             if (out.summary && typeof out.summary === 'object' && 'watchListCount' in out.summary) {
                 const s = { ...out.summary }; delete s.watchListCount; out.summary = s;
             }
@@ -4070,6 +4174,19 @@
             return { statedTime, statedMs: new Date(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Number(dm[4]), Number(dm[5])).getTime(),
                      cgm: Number(fields.cgm), fs: Number(fields.fs), note: fields.note ?? null, extra: Object.keys(extra).length ? extra : null };
         };
+        // DEF-370: a REFUTED line's datetime is the low's. The meter's own time, where the owner gave one, is in the note as
+        // "fs HH:MM" (instructions, Turn 2 §5), so a meter can sit beside a run it does not refute and a session need not
+        // ask for it again. Declared per run; no match, class or count reads it.
+        const NEAREST_METER_MAX_MIN = 60;
+        const NEAREST_METER_BASIS = 'runs[].nearestMeter = the closest meter value in the REFUTED lines within 60 min of the run\'s nadir, whether or not it refutes the run; timeBasis note = the time in the line\'s note (fs HH:MM), line = the line\'s own datetime, which is the low\'s, not the meter\'s; null = no such line, which is not proof that no meter was taken (DEF-370) — declared only, no gate reads it';
+        const meterTimeOf = (l) => {
+            const m = typeof l.note === 'string' ? l.note.match(/(?:^|\s)fs ~?(\d{2}):(\d{2})(?!\d)/) : null;
+            if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return { ms: l.statedMs, timeBasis: 'line' };
+            const stated = new Date(l.statedMs);
+            const onDay = (d) => new Date(stated.getFullYear(), stated.getMonth(), stated.getDate() + d, Number(m[1]), Number(m[2])).getTime();
+            const ms = [0, -1, 1].map(onDay).reduce((best, t) => (Math.abs(t - l.statedMs) < Math.abs(best - l.statedMs) ? t : best));
+            return { ms, timeBasis: 'note' };
+        };
         // agp7day's own population, by reading object: calculateAGP's midnight-anchored window (input order), its first-in-
         // minute de-dup, then its value filter. Its size is checked against agp7day.readingCount on every run.
         const agpPopulationOf = (glucoseInput, days, asOf) => {
@@ -4108,6 +4225,14 @@
                 return { l, idx: i, ambiguous, reason: null };
             });
             const winner = new Map(); outcomes.forEach((o, k) => { if (o.idx !== null) winner.set(o.idx, k); });
+            const meters = outcomes.filter((o, k) => o.idx === null || winner.get(o.idx) === k).map(o => ({ l: o.l, ...meterTimeOf(o.l) }));
+            const nearestMeter = new Map();
+            ev.forEach(x => {
+                let best = null;
+                meters.forEach(m => { const away = Math.abs(m.ms - x.nadirMs); if (away <= NEAREST_METER_MAX_MIN * MIN && (best === null || away <= best.away)) best = { m, away }; });
+                if (best) nearestMeter.set(x.ei + ':' + x.ri, { fs: best.m.l.fs, minutesFromNadir: Math.round((best.m.ms - x.nadirMs) / MIN), timeBasis: best.m.timeBasis,
+                                                               lineTime: best.m.l.statedTime, loggedOn: best.m.l.loggedOn });
+            });
             const pop = agpPopulationOf(glucoseInput, agp7day?.days ?? 7, asOf);
             const perRun = new Map(), perEvent = new Map(); let removed = 0, removedVeryLow = 0, moved = 0; const removedByHour = {};
             winner.forEach((k, i) => {
@@ -4163,7 +4288,7 @@
                                   populationCheck: { readings: pop.size, agpReadingCount: agp7day?.readingCount ?? null, equal: agp7day ? pop.size === agp7day.readingCount : null },
                                   ...(netUnavailableReason ? { netUnavailableReason } : {}),
                                   basis: REFUTED_BASIS, ...(linesParsed === 0 ? { note: 'no REFUTED lines in the history yet' } : {}) } };
-            return { perEvent, perRun, out };
+            return { perEvent, perRun, nearestMeter, out };
         };
         // [REFUTED-END]
         // DEF-237 (v4.0.5): a cached session says so in the FIRST line of every surface — the
@@ -4332,7 +4457,7 @@
         };
         const parseOverrideReason = (reason) => {
             const empty = { active: null, percent: null, smbsOff: null, target: null, wasNow: null, base: null,
-                            effective: effectiveFromTokens(null, null, null, null) };
+                            effective: effectiveFromTokens(null, null, null, null), pairs: null, middlewareBasalCut: null };
             if (typeof reason !== 'string' || !reason) return empty;
             const onOff = reason.match(/Override (On|Off)/);
             if (!onOff) return empty;
@@ -4342,9 +4467,12 @@
             const wasNow = { isf: nowOf('ISF'), basal: nowOf('Basal'), cr: nowOf('CR') };
             const cf = reason.match(/Carb floor [\d.]+ g\/hr \(impact [\d.]+ ISF ([\d.]+) CR ([\d.]+)\)/);
             const base = cf ? { isf: parseFloat(cf[1]), cr: parseFloat(cf[2]) } : null;
+            const pairOf = (name, nowMayBeZero) => { const m = reason.match(new RegExp(name + ' was\\/now ([\\d.]+)\\/([\\d.]+)'));
+                const was = m ? parseFloat(m[1]) : NaN, now = m ? parseFloat(m[2]) : NaN; return was > 0 && (now > 0 || (nowMayBeZero && now === 0)) ? { was, now } : null; };
             return { active: onOff[1] === 'On', percent, smbsOff: /SMBs off/.test(reason),
                      target: num(/Target:? (\d+)/), wasNow, base,
-                     effective: effectiveFromTokens(wasNow, percent, base, base ? 'reason_carb_floor' : null) };
+                     effective: effectiveFromTokens(wasNow, percent, base, base ? 'reason_carb_floor' : null),
+                     pairs: { isf: pairOf('ISF', false), basal: pairOf('Basal', true), cr: pairOf('CR', false) }, middlewareBasalCut: /NEGATIVE BASAL MODE ON/.test(reason) };
         };
         // The fallback base from a schedule resolver: (dateLike) => { schedules } → (ms) => { isf, cr }.
         const profileBaseFromSchedules = (schedAtFn) => (ms) => {
@@ -4459,6 +4587,52 @@
             // a part that ended at the next preset's start does not contain that instant (DEF-280)
             const ep = (observed._episodes || []).find(e => e.startMs <= t && (e.endMs === null || t < e.endMs || (t === e.endMs && e.endBasis !== 'next_preset_start'))) || null;
             return { active: true, percent: pick.parsed.percent ?? (ep ? ep.percent : null), preset: ep ? ep.preset : null };
+        };
+        // DEF-368: what a preset changes against base, on paper. A review read a 90 % preset as having cost a lunch its
+        // insulin when the entry was delivered at 1.06 of plan; the export had no figure, so the session estimated one.
+        // The middleware's own basal cut rides in the same Basal was/now token (it differs with no override on only, and
+        // always, when NEGATIVE BASAL MODE ON is present), so a cut row borrows the preset's factor from an uncut row.
+        const OVERRIDE_ROW_HOLD_MIN = 15;
+        const OVERRIDE_INSULIN_BASIS = 'episodes[].insulinVsBase compares the preset with base on paper: basalScheduleChangeUnits = the preset\'s own change to the scheduled basal rate over the episode (Basal was/now, each loop row held at most 15 min; on rows where the middleware also cut basal, the preset\'s factor is read from the nearest row without that cut, and middlewareCutMin counts them); entries[] = each non-rescue carb entry inside it, planned at the base CR and at the preset\'s CR (CR was/now; not scaled when ISF moved and CR did not). Scheduled and planned insulin, NOT delivered: SMBs, IOB subtraction and correction strength are not in it. Read the entry\'s deliveredShareOfPlan before saying a preset cost insulin (DEF-368) — declared only, no gate reads it';
+        const overrideCrFactor = (parsed) => {
+            const cr = parsed?.pairs?.cr ?? null, isf = parsed?.pairs?.isf ?? null, percent = parsed?.percent ?? null;
+            if (!cr) return { factor: null, basis: 'no readable CR was/now token' };
+            if (Math.abs(cr.now - cr.was) > OVERRIDE_BASE_TOLERANCE.cr) return { factor: cr.was / cr.now, basis: 'reason_was_now' };
+            if (percent === null || percent === 100 || (isf !== null && Math.abs(isf.now - isf.was) > OVERRIDE_BASE_TOLERANCE.isf)) return { factor: 1, basis: 'cr_not_scaled' };
+            return { factor: null, basis: 'CR unscaled under a percent, and ISF not shown to have moved' };
+        };
+        const buildOverrideInsulin = (observed, mealPlans) => {
+            const rows = observed?._rows || [], holdMs = OVERRIDE_ROW_HOLD_MIN * 60000, lastRowMs = rows.length ? rows[rows.length - 1].t : null;
+            const rounded = (x, per) => Number.isFinite(x) ? (Math.round(x * per) / per || 0) : null;
+            const plansFromMs = mealPlans?.meta?.windowStart ? new Date(mealPlans.meta.windowStart).getTime() : NaN;
+            const planEntries = (mealPlans?.records || []).flatMap(rec => (rec.entryStates || []).filter(e => e.rescue !== true).map(e => ({ e, rec, ms: new Date(e.time).getTime() })));
+            return (observed?._episodes || []).map(ep => {
+                if (!ep.sources.includes('devicestatus.reason')) return { available: false, reason: 'no loop row confirms this episode' };
+                const endMs = ep.endMs === null ? lastRowMs : ep.endMs;
+                const active = rows.filter(r => r.parsed.active === true && r.t >= ep.startMs && r.t < endMs);
+                const ownFactor = (r) => { const b = r.parsed.pairs?.basal ?? null; return b && r.parsed.middlewareBasalCut !== true ? b.now / b.was : null; };
+                let units = 0, coveredMs = 0, cutMs = 0;
+                active.forEach((r, i) => {
+                    const b = r.parsed.pairs?.basal ?? null; if (!b) return;
+                    let factor = ownFactor(r);
+                    for (let k = i - 1; factor === null && k >= 0; k--) factor = ownFactor(active[k]);
+                    for (let k = i + 1; factor === null && k < active.length; k++) factor = ownFactor(active[k]);
+                    if (factor === null) return;
+                    const heldMs = Math.min(active[i + 1] ? active[i + 1].t : endMs, endMs, r.t + holdMs) - r.t;
+                    units += b.was * (factor - 1) * heldMs / 3600000; coveredMs += heldMs; if (r.parsed.middlewareBasalCut === true) cutMs += heldMs;
+                });
+                const entries = planEntries.filter(x => x.ms >= ep.startMs && x.ms < endMs).map(({ e, rec, ms }) => {
+                    const row = active.filter(r => r.t <= ms && ms - r.t <= holdMs).pop() || null;
+                    const f = row ? overrideCrFactor(row.parsed) : { factor: null, basis: 'no loop row in the 15 min before the entry' };
+                    const planned = e.cr > 0 ? e.grams / e.cr : null, atPreset = planned !== null && f.factor !== null ? planned * f.factor : null;
+                    return { time: e.time, grams: e.grams, crFactor: rounded(f.factor, 1000), crFactorBasis: f.basis, plannedUnits: rounded(planned, 100), plannedAtPresetUnits: rounded(atPreset, 100),
+                             changeUnits: atPreset === null ? null : rounded(atPreset - planned, 100), deliveredShareOfPlan: rounded(rec.deliveredShareOfPlan, 100), openAtFetch: rec.openAtFetch };
+                });
+                return { available: true, basalScheduleChangeUnits: coveredMs > 0 ? rounded(units, 100) : null, basalCoveredMin: Math.round(coveredMs / 60000),
+                         basalUncoveredMin: Math.round((endMs - ep.startMs - coveredMs) / 60000), middlewareCutMin: Math.round(cutMs / 60000), entries,
+                         mealPlanChangeUnits: entries.some(x => x.changeUnits === null) ? null : rounded(entries.reduce((a, x) => a + x.changeUnits, 0), 100),
+                         entriesComplete: Number.isFinite(plansFromMs) ? ep.startMs >= plansFromMs : null };
+            });
         };
         // [OVERRIDE-OBSERVED-END]
         // [PRESET-CATALOG-START] v4.2.5. The phone's override presets as it uploaded them (Spec H:
@@ -5110,6 +5284,63 @@
             if (!(cell.readings > 0)) return { readings: 0, tir: null, titr: null, tbr70: null, tar250: null };
             return { readings: cell.readings, tir: kpiRound1(kpiPct(cell, 'tir')), titr: kpiRound1(kpiPct(cell, 'titr')), tbr70: kpiRound1(kpiPct(cell, 'vlow', 'low')), tar250: kpiRound1(kpiPct(cell, 'vhigh')) };
         };
+        const quantileOf = (values, q) => { const v = values.filter(Number.isFinite).sort((a, b) => a - b); if (!v.length) return null; const i = (v.length - 1) * q, lo = Math.floor(i); return kpiRound1(v[lo] + (v[Math.min(lo + 1, v.length - 1)] - v[lo]) * (i - lo)); };
+        const spreadOf = (values) => ({ median: quantileOf(values, 0.5), q1: quantileOf(values, 0.25), q3: quantileOf(values, 0.75), n: values.filter(Number.isFinite).length });
+        const BEST_WORST_MIN_ACTIVE_PCT = 70, BEST_WORST_MIN_DAYS = 8;
+        const BEST_WORST_BASIS = 'the 28 complete days ranked by TIR 70–180 (tie: lower time under 70, then the later date); best and worst = the top and bottom quarter (days ÷ 4, rounded down) of the days with 70 % or more of their readings; figures are medians over the days in the group, and counts of days. A sitting = carb entries less than 45 min apart. Differences only: nothing here says what caused a day, and seven days a side is few. Lead time before eating, high-GI meals and unlogged food are not in Nightscout: read them in the CONTEXT lines of the dates named (DEF-331) — declared only, nothing reads it';
+        const buildBestWorstDays = (typed, sittings, treatments) => {
+            const eligible = typed.filter(x => x.day.expectedReadings > 0 && x.day.readings / x.day.expectedReadings * 100 >= BEST_WORST_MIN_ACTIVE_PCT);
+            const head = { eligibleDays: eligible.length, excludedDays: typed.length - eligible.length };
+            if (eligible.length < BEST_WORST_MIN_DAYS) return { ...head, best: null, worst: null, reason: 'fewer than ' + BEST_WORST_MIN_DAYS + ' days with enough readings', basis: BEST_WORST_BASIS };
+            const presets = treatments.filter(t => /exercise/i.test(t.eventType) && String(t.notes || '').trim()).map(t => ({ ms: kpiTreatmentMs(t), name: String(t.notes).trim() })).filter(p => Number.isFinite(p.ms));
+            const ranked = eligible.map(x => ({ ...x, tir: kpiPct(x.day, 'tir'), tbr: kpiPct(x.day, 'vlow', 'low') })).sort((a, b) => b.tir - a.tir || a.tbr - b.tbr || b.day.startMs - a.day.startMs);
+            const perDay = (x) => { const m = sittings.filter(st => st[0].ms >= x.day.startMs && st[0].ms < x.day.endMs), entries = m.flat();
+                return { grams: entries.reduce((a, e) => a + e.grams, 0), sittings: m.length, noBolus: entries.filter(e => e.bolusAfterMin === null).length, lateBolus: entries.filter(e => e.bolusAfterMin > 5).length, largest: m.length ? Math.max(...m.map(st => st.reduce((a, e) => a + e.grams, 0))) : null }; };
+            const group = (xs) => { const p = xs.map(perDay), dayCount = (f) => xs.filter(f).length, names = {};
+                xs.forEach(x => new Set(presets.filter(q => q.ms >= x.day.startMs && q.ms < x.day.endMs).map(q => q.name)).forEach(n => { names[n] = (names[n] || 0) + 1; }));
+                return { dates: xs.map(x => x.day.date).sort(), overall: dayTypeMetrics(kpiPool(xs.map(x => x.day))), carbGrams: quantileOf(p.map(d => d.grams), 0.5), sittings: quantileOf(p.map(d => d.sittings), 0.5), largestSittingGrams: quantileOf(p.map(d => d.largest), 0.5),
+                         entriesWithoutBolus: quantileOf(p.map(d => d.noBolus), 0.5), entriesBolusedLate: quantileOf(p.map(d => d.lateBolus), 0.5),
+                         daysWeekend: dayCount(x => x.row.weekpart === 'weekend'), daysActivityPreset: dayCount(x => x.row.activityPreset === 'yes'), daysPodDay1: dayCount(x => x.row.podDay === 'day1'), daysSensorDay1: dayCount(x => x.row.sensorDay === 'day1'),
+                         presetDays: Object.fromEntries(Object.keys(names).sort().map(n => [n, names[n]])) }; };
+            const k = Math.floor(ranked.length / 4);
+            return { ...head, daysPerGroup: k, best: group(ranked.slice(0, k)), worst: group(ranked.slice(-k)), basis: BEST_WORST_BASIS };
+        };
+        const MEAL_SLOTS = [['breakfast', 5, 11], ['lunch', 11, 14], ['snack', 14, 17], ['dinner', 17, 21]];
+        const MEAL_RESPONSE = { minGrams: 15, windowMin: 240, minWindowMin: 120, startMaxAgeMin: 15, minReadShare: 0.8, lateMin: 5 };
+        const MEAL_RESPONSE_BASIS = 'sittings of 15 g or more (carb entries less than 45 min apart) in the last 28 complete days, by the local time of the first entry: breakfast 05–11, lunch 11–14, snack 14–17, dinner 17–21, other = the rest; each read from its first entry to 4 h, or to the next sitting if sooner; left out and counted: under 2 h to the next sitting, no reading in the 15 min before, or under 80 % of the readings. rise = peak − start; minToPeak and minBackTo180 run from the first entry; minBackTo180 = the first reading at or under 180 after a peak over 180, counted in notBackBy when there is none in the window; bolus = how the first entry was dosed: with (within 5 min), late (later), none (no paired bolus: nothing given, or given more than 2 min earlier). Time between the bolus and eating is not in Nightscout. Quartiles are interpolated (DEF-332) — declared only, nothing reads it';
+        const buildMealResponse = (nightscoutData, lh, sittings) => {
+            const seen = new Set(), readings = [];
+            [...(nightscoutData?.glucose || []), ...(nightscoutData?.longHorizon?.glucose || [])].forEach(r => { if (!r || !r.dateString || !(Number.isFinite(r.sgv) && r.sgv > 20 && r.sgv < 500)) return; const ms = new Date(r.dateString).getTime(), k = String(r.dateString).substring(0, 16); if (!Number.isFinite(ms) || seen.has(k)) return; seen.add(k); readings.push({ ms, v: r.sgv }); });
+            readings.sort((a, b) => a.ms - b.ms);
+            const fromMs = lh.days[0].startMs, toMs = lh.days[lh.days.length - 1].endMs, skipped = { nextSittingWithin2h: 0, noStartReading: 0, tooFewReadings: 0 }, rows = [];
+            sittings.forEach((st, i) => {
+                const at = st[0].ms, grams = st.reduce((a, e) => a + e.grams, 0); if (at < fromMs || at >= toMs || grams < MEAL_RESPONSE.minGrams) return;
+                const next = sittings[i + 1] ? sittings[i + 1][0].ms : Infinity, end = Math.min(at + MEAL_RESPONSE.windowMin * 60000, next, lh.asOfMs);
+                if (end - at < MEAL_RESPONSE.minWindowMin * 60000) { skipped.nextSittingWithin2h++; return; }
+                const start = readings.filter(r => r.ms <= at && r.ms >= at - MEAL_RESPONSE.startMaxAgeMin * 60000).pop(); if (!start) { skipped.noStartReading++; return; }
+                const win = readings.filter(r => r.ms > at && r.ms <= end); if (win.length < MEAL_RESPONSE.minReadShare * (end - at) / 300000) { skipped.tooFewReadings++; return; }
+                const peak = win.reduce((m, r) => (r.v > m.v ? r : m), win[0]), back = peak.v > 180 ? win.find(r => r.ms > peak.ms && r.v <= 180) || null : null, h = new Date(at).getHours(), b = st[0].bolusAfterMin;
+                rows.push({ slot: (MEAL_SLOTS.find(([, a, z]) => h >= a && h < z) || ['other'])[0], bolus: b === null ? 'none' : b > MEAL_RESPONSE.lateMin ? 'late' : 'with', grams, start: start.v, peak: peak.v, rise: peak.v - start.v, toPeak: Math.round((peak.ms - at) / 60000), over180: peak.v > 180, back: back ? Math.round((back.ms - at) / 60000) : null });
+            });
+            const cell = (xs) => ({ sittings: xs.length, grams: spreadOf(xs.map(x => x.grams)), startBg: spreadOf(xs.map(x => x.start)), rise: spreadOf(xs.map(x => x.rise)), peak: spreadOf(xs.map(x => x.peak)), minToPeak: spreadOf(xs.map(x => x.toPeak)),
+                                    peakOver180: xs.filter(x => x.over180).length, minBackTo180: spreadOf(xs.map(x => x.back)), notBackBy: xs.filter(x => x.over180 && x.back === null).length });
+            const slots = {};
+            MEAL_SLOTS.map(m => m[0]).concat('other').forEach(n => { const xs = rows.filter(r => r.slot === n); slots[n] = { all: cell(xs), byBolus: Object.fromEntries(['with', 'late', 'none'].map(k => [k, cell(xs.filter(x => x.bolus === k))])) }; });
+            return { slots, skipped, basis: MEAL_RESPONSE_BASIS };
+        };
+        const HIGH_DAYS_BASIS = 'minutes = 5 × the readings at or above the line (220, 250) on that local date, together or not; same readings as days[]. maxBg = the highest. today = the fetch\'s own date so far, never a complete day. last7 = today and the six dates before it: reached250 lists the dates with one reading at 250 or higher. schoolDay: no = Saturday or Sunday; unknown = every weekday, because holidays and half days are not in Nightscout: take them from the owner\'s answers and the CONTEXT lines, never from the weekday (DEF-382) — declared only, nothing reads it';
+        const buildHighDays = (nightscoutData, lh) => {
+            const seen = new Set(), byDate = new Map();
+            [...(nightscoutData?.glucose || []), ...(nightscoutData?.longHorizon?.glucose || [])].forEach(r => {
+                if (!r || !r.dateString || !(Number.isFinite(r.sgv) && r.sgv > 20 && r.sgv < 500)) return; const ms = new Date(r.dateString).getTime(), k = String(r.dateString).substring(0, 16);
+                if (!Number.isFinite(ms) || ms > lh.asOfMs || seen.has(k)) return; seen.add(k);
+                const date = getLocalDateString(new Date(ms)), d = byDate.get(date) || { readings: 0, over220: 0, over250: 0, max: null }; byDate.set(date, d);
+                d.readings++; if (r.sgv >= 220) d.over220++; if (r.sgv >= 250) d.over250++; if (d.max === null || r.sgv > d.max) d.max = r.sgv; });
+            const a = new Date(lh.asOfMs), row = (back) => { const at = new Date(a.getFullYear(), a.getMonth(), a.getDate() - back, 12), date = getLocalDateString(at), d = byDate.get(date) || null;
+                return { date, schoolDay: at.getDay() === 0 || at.getDay() === 6 ? 'no' : 'unknown', readings: d ? d.readings : 0, min220: d ? d.over220 * 5 : null, min250: d ? d.over250 * 5 : null, maxBg: d ? d.max : null }; };
+            const today = row(0), days = Array.from({ length: LONG_HORIZON_DAYS }, (_, i) => row(LONG_HORIZON_DAYS - i)), week = days.slice(-6).concat(today);
+            return { days, today, last7: { from: week[0].date, to: today.date, daysWithReadings: week.filter(d => d.readings > 0).length, reached250: week.filter(d => d.maxBg !== null && d.maxBg >= 250).map(d => d.date) }, basis: HIGH_DAYS_BASIS };
+        };
         const buildDayTypeOutcomes = (nightscoutData) => {
             const lh = buildLongHorizonDays(nightscoutData, { asOf: nightscoutData?.fetchedAt ?? null });
             const activityStarts = lh.treatments
@@ -5138,7 +5369,13 @@
                     });
                 });
             });
+            const carbs = lh.treatments.filter(t => Number.isFinite(t.carbs) && t.carbs > 0 && Number.isFinite(kpiTreatmentMs(t))).sort((a, b) => kpiTreatmentMs(a) - kpiTreatmentMs(b));
+            const pairable = lh.treatments.filter(t => Number.isFinite(kpiTreatmentMs(t)) && (t.carbs > 0 || (t.insulin > 0 && !(t.eventType && String(t.eventType).includes('SMB')))));
+            const paired = ledgerPairMealBoluses(carbs, pairable).map(p => ({ ms: kpiTreatmentMs(p.entry), grams: p.entry.carbs, bolusAfterMin: p.bolus ? Math.round((kpiTreatmentMs(p.bolus) - kpiTreatmentMs(p.entry)) / 60000) : null }));
+            const sittings = [];
+            paired.forEach(e => { const m = sittings[sittings.length - 1]; if (m && e.ms - m[m.length - 1].ms < OWNER_SITTING_GAP_MIN * 60000) m.push(e); else sittings.push([e]); });
             return { days: typed.map(x => x.row), windows,
+                     bestWorst: buildBestWorstDays(typed, sittings, lh.treatments), mealResponse: buildMealResponse(nightscoutData, lh, sittings), highDays: buildHighDays(nightscoutData, lh),
                      meta: { asOf: lh.asOf, asOfBasis: lh.asOfBasis, dimensionRules: { ...DAY_TYPE_RULES }, activityPresetNames: [...ACTIVITY_PRESET_NAMES], completeDaysOnly: true, basis: DAY_TYPE_BASIS } };
         };
         const AUTOISF_AT_EVENT_BASIS = 'per dose: the devicestatus record that issued an SMB carries that SMB (`Microbolusing xU` within ' + (AUTOISF_SMB_MATCH_MS / 60000) + ' min, units within ' + AUTOISF_SMB_UNITS_TOL + ') → exact; a manual bolus gets the loop state at its timestamp (before-record) → loop_state_only (the bolus calculator\'s ISF is not in the feed); no record within the before-lookup window → unavailable; duraMinutesInWindow = ' + AUTOISF_RECORD_MIN + ' min × records in the window with dura > 1 (asserted cycle length); correctionAuthority is unchanged and stays on the profile ISF (DEF-269)';
@@ -5643,7 +5880,7 @@
                 + '- Event census: detected ' + (c.detected ?? '?') + '; emitted ' + (c.emittedRecords ?? '?') + ' → ' + emittedByType + '\n'
                 + '- Dropped: as signal ' + (c.droppedAsSignal ?? '?') + ' → ' + droppedByType
                 + '; structural ' + (c.droppedAsStructural ?? '?') + '; deduplicated ' + (c.dedupedDuplicates ?? '?') + '\n'
-                + '- Body state logged: ' + (m.bodyStateLogged ?? 'unknown') + ' (a fact; not applied as a filter to anything above)\n\n'
+                + '- Body state logged: ' + (m.bodyStateLogged ?? 'unknown') + ' (a fact; not applied as a filter to anything above)\n' + formatOvernightCgmGaps(exp?.safetyFacts?.overnightCgmGaps) + '\n'
                 + formatOwnerQuestionsMarkdown(exp?.ownerQuestions)
                 + formatDecisionLogMarkdown(exp?.decisionLog) + '---\n\n';
         };
@@ -14332,7 +14569,7 @@
                 if (primaryBundlesCheck.length === 0 && !hasUrgent && basalRatioOk && tirOk && veryLowOk && !hasSignificantSignals && !hasDivergences) {
                     return atExportBoundary({
                         meta: {
-                            version: '4.7.0',
+                            version: '4.11.0',
                             timestamp: new Date().toISOString(),
                             localTimestamp: new Date().toLocaleString(),
                             analysisWindow: config.basalSignalWindow || 7,
@@ -14865,7 +15102,7 @@
                 // Assemble structured export
                 const structured = {
                     meta: {
-                        version: '4.7.0',
+                        version: '4.11.0',
                         timestamp: new Date().toISOString(),
                         localTimestamp: new Date().toLocaleString(),
                         analysisWindow: config?.analysisWindow || 7,
@@ -20443,7 +20680,7 @@
                                     <h1 className="text-2xl font-bold text-white mb-1">
                                         Daily Insulin Settings Review
                                     </h1>
-                                    <p className="text-gray-400 text-sm">v4.7.0 — treated lows are not shape-flagged; episodes under 80 declared with the same shape</p>
+                                    <p className="text-gray-400 text-sm">v4.11.0 — time at 220 and 250 by day, carbs on board at the fetch, and the range behind the monthly TIR</p>
                                     {/* [DS-FETCH-SCREEN-START] DEF-273 (v4.2.1): the devicestatus fetch, chunk by chunk, where the owner can see it. */}
                                     {analysisResults?.nightscoutData?.deviceStatusFetch && (
                                         <p className="text-gray-500 text-xs mt-1">
