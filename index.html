@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Daily Insulin Settings Review v4.11.0</title>
+    <title>Daily Insulin Settings Review v4.12.0</title>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
@@ -3400,6 +3400,18 @@
                          cr, plannedUnits: cr === null ? null : r2(entry.carbs / cr), bolusUnits: bolus ? bolus.insulin : null,
                          bolusAfterMin: bolus ? Math.round((new Date(bolus.created_at).getTime() - atMs) / 60000) : null, enteredLateMin: enteredLateMinOf(entry) };
             };
+            const doseKey = (t) => new Date(t.created_at).getTime() + '|' + t.insulin;
+            const pairedAnywhere = new Set(ledgerPairMealBoluses(treatments.filter(t => t && t.created_at && t.carbs > 0).sort((a, b) => new Date(a.created_at) - new Date(b.created_at)), treatments).map(p => p.bolus).filter(Boolean).map(doseKey));
+            const priorUnpairedOf = (p, firstMs) => {
+                if (!p.horizon) return null;
+                const fromMs = new Date(p.horizon.fromISO).getTime();
+                const boluses = treatments.filter(t => t && t.created_at && t.insulin > 0 && !(t.eventType && String(t.eventType).includes('SMB')) && !pairedAnywhere.has(doseKey(t)))
+                    .map(t => ({ ms: new Date(t.created_at).getTime(), units: t.insulin })).filter(b => b.ms >= firstMs - PRIOR_BOLUS_MIN * 60000 && b.ms < fromMs).sort((a, b) => a.ms - b.ms);
+                if (!boluses.length) return null;
+                const units = boluses.reduce((a, b) => a + b.units, 0);
+                return { units: r2(units), budgetRatioUpperWith: p.expectedUnits > 0 ? r2((p.deliveredUnits + units) / p.expectedUnits) : null,
+                         boluses: boluses.map(b => ({ time: new Date(b.ms).toISOString(), units: b.units, minBefore: Math.round((firstMs - b.ms) / 60000) })) };
+            };
             let rescueEntries = 0, rescuePresetUnknownEntries = 0, rescueBolusGuardedEntries = 0, rescueGuardNoCr = 0;
             const stateOfBolus = new Map();
             const mealEpisodes = governing.map(g => {
@@ -3430,6 +3442,7 @@
                     iobAtFirstEntryNet: p.iobAtFirstEntry ? p.iobAtFirstEntry.net : null,
                     entryStates,
                     lateEntries: entryStates.filter(e => e.enteredLateMin !== null && e.enteredLateMin >= LATE_ENTRY_MIN).length,
+                    priorUnpaired: priorUnpairedOf(p, new Date(episode[0].created_at).getTime()),
                     ...(p.expectedUnits === null ? { note: p.note } : {}),
                     ledgerEvents: [], ledgerEventsMidEpisode: [] };
                 return { record, episode };
@@ -3450,13 +3463,15 @@
                 meta: { windowStart: mealWindow.start, windowEnd: mealWindow.end, episodes: mealEpisodes.length, entries: windowEntries.length, profileLookups: mealTally,
                         ledgerEventsUnplaced: { count: unplaced.length, events: unplaced }, ledgerEventsWithoutPlan: withoutPlan,
                         rescueRule: RESCUE_RULE, rescueEntries, rescuePresetUnknownEntries, rescueBolusGuardedEntries, rescueGuardNoCr,
-                        lateEntryRule: LATE_ENTRY_RULE,
+                        lateEntryRule: LATE_ENTRY_RULE, priorUnpairedRule: PRIOR_UNPAIRED_RULE,
                         basis: 'one plan per carb episode in the analysis window, from the same builders as eventLedger[].plan; identical to it where an event exists; declared only, nothing reads it',
                         asOfBasis: 'dataFetchedAt' },
                 repeatedMaxBolus: buildRepeatedMaxBolus(treatments.filter(t => { const at = t && t.created_at ? new Date(t.created_at).getTime() : NaN; return at >= mealWindow.startMs && at <= mealWindow.endMs; }), stateOfBolus) };
             return { eventLedger: ledger, eventCensus: census, profileLookups: profileTally, mealPlans };
         };
         const LATE_ENTRY_MIN = 15;
+        const PRIOR_BOLUS_MIN = 60;
+        const PRIOR_UNPAIRED_RULE = 'records[].priorUnpaired = the non-SMB boluses from 60 min to just over 2 min before the first entry that pair with no carb entry; null = none. The horizon opens 2 min before the first entry, so deliveredUnits, unpairedBolusUnits and all three budget figures of this record, and of eventLedger[].plan for the same meal, leave them out. budgetRatioUpperWith = the upper bound with them in. A long pre-bolus, a dose given in parts or a correction: the export cannot tell which, so ask. Until answered, budgetRatioUpper is not an upper bound on this meal, and a low one is no evidence for a stronger CR. Nothing is re-paired and no figure moves (DEF-296) — declared only, nothing gates on it';
         const LATE_ENTRY_RULE = 'entryStates[].enteredLateMin = minutes from the time the entry carries (created_at) to when the phone made the record (creation_date; the server\'s srvCreated where that is missing); positive = logged, or moved, after the time it carries; negative = carries a later time; null = neither timestamp is there. lateEntries = entries at 15 min or more. A late entry\'s bolus was given without it, so pairing, bolusAfterMin, iobNet, cobBefore and deliveredShareOfPlan on that record describe a dose the calculator never saw this entry for; episodes, pairing and plans are unchanged (DEF-342) — declared only, nothing reads it';
         const REPEATED_MAX_BG_STEP = 10;
         const REPEATED_MAX_BOLUS_BASIS = 'the largest non-SMB bolus in the analysis window and every bolus of that same size; inputsDiffer = two of them were dosed from a different carb count, CR or BG (10 mg/dL or more apart), each read from the carb entry the bolus pairs with (null: fewer than two pair with one); possibleCeiling = the size repeats on two or more local dates and the inputs differ, which a dose limit such as Max Bolus produces and a calculated dose rarely does. It is a question for the owner, not a finding: the pump\'s and the app\'s limits are not in Nightscout (DEF-334) — declared only, nothing reads it';
@@ -3817,7 +3832,7 @@
                      rule1JoinBasis: 'one row per parameterSpans entry; a low appears under a block when the join v7.2 §1 names puts it there. No exclusions are applied — voids, superseded regimes and fingerstick contradictions are the reviewer\'s, per event. Nothing reads this field (DEF-254).',
                      lowEventsWindow: { start: safetyWindow.start, end: safetyWindow.end, days: safetyWindow.days, basis: 'analysisWindow (DEF-258) — ' + safetyWindow.basis },
                      lowEventsCoverLowMass: { lowEventReadings, hourlyLowMassReadings, equal: lowEventReadings === hourlyLowMassReadings },
-                     sleepWindowLowRuns, overnightCgmGaps,
+                     sleepWindowLowRuns, overnightCgmGaps, isfEvidence: buildIsfEvidence(nightscoutData, parameterSpans.filter(p => p.parameter === 'isf'), safetyWindow.startMs, safetyWindow.endMs),
                      slotAgeRunsBasis: SLOT_AGE_RUNS_BASIS,
                      refuted: refutedUnavailable || refutedBuilt.out,
                      profileLookups: safetyProfileTally,
@@ -3825,6 +3840,22 @@
         };
         const SUDDEN_DROP = { minMgdl: 20, windowBeforeMin: 15, windowAfterMin: 20, maxSpanMin: 20, maxNetIob: 0.5 };
         const SUDDEN_DROP_RULE = 'lowEvents[].suddenDrop: fallMgdl = highest reading in the 15 min before the nadir − nadir; reboundMgdl = highest reading in the 20 min after it − nadir; spanMin = first to last reading under 70; possibleSensorLow = fall ≥ 20 and rebound ≥ 20 and span ≤ 20 min and net IOB at the low ≤ 0.5 U and not treatedNearEvent (null when a reading or the IOB is missing). It asks for a meter. It never refutes, excludes or uncounts a low: only a meter does (DEF-333) — no gate, count or rule reads it';
+        const ISF_EVIDENCE = { carbFreeMin: 240, maxGapMin: 10, minMinutes: 60, minExpectedFall: 30, enough: 5 };
+        const ISF_EVIDENCE_BASIS = 'per ISF block, how often the loop\'s insulin was tested without food or a preset in the way: a clean stretch = loop records no more than 10 min apart inside the block, 60 min or longer, each with COB 0, no override on and no carb entry in the 4 h before, over which the loop\'s own BGI adds up to an expected fall of 30 or more. evidence: none = no such stretch, few = under 5, some = 5 or more. No fit is given, on purpose: the loop doses more when glucose resists, so fall ÷ expected fall on these stretches is not a read of ISF, and correctionAuthority is not one either. none means a change to that block rests on meals and guesses: say so (DEF-383) — declared only, nothing reads it';
+        const buildIsfEvidence = (nightscoutData, isfSpans, startMs, endMs) => {
+            const carbMs = (nightscoutData?.treatments || []).filter(t => t && t.created_at && t.carbs > 0).map(t => new Date(t.created_at).getTime()).filter(Number.isFinite).sort((a, b) => a - b);
+            const minutesOf = (hhmm) => { const [h, m] = hhmm.split(':').map(Number); return h * 60 + m; }, starts = isfSpans.map(b => minutesOf(b.time));
+            const blockAt = (ms) => { const d = new Date(ms), m = d.getHours() * 60 + d.getMinutes(); let hit = isfSpans.length - 1; starts.forEach((st, i) => { if (st <= m) hit = i; }); return hit; };
+            const rows = dedupDeviceStatus(nightscoutData?.deviceStatus).records.map(d => { const t = new Date(d.created_at).getTime(), reason = d.openaps?.suggested?.reason; if (!d.openaps || !(t >= startMs && t <= endMs)) return null;
+                const bgi = typeof reason === 'string' ? reason.match(/BGI: (-?[\d.]+)/) : null, o = parseOverrideReason(reason), cob = extractCOB(d).value, last = carbMs.filter(c => c <= t).pop();
+                return { t, block: blockAt(t), bgi: bgi ? Number(bgi[1]) : NaN, clean: cob === 0 && o.active === false && bgi !== null && (last === undefined || t - last >= ISF_EVIDENCE.carbFreeMin * 60000) }; }).filter(Boolean).sort((a, b) => a.t - b.t);
+            if (!isfSpans.length) return { blocks: [], loopRecordsRead: rows.length, basis: ISF_EVIDENCE_BASIS };
+            const found = isfSpans.map(() => []); let run = [];
+            const close = () => { if (run.length > 1) { const minutes = (run[run.length - 1].t - run[0].t) / 60000, fall = -run.reduce((a, r) => a + r.bgi, 0); if (minutes >= ISF_EVIDENCE.minMinutes && fall >= ISF_EVIDENCE.minExpectedFall) found[run[0].block].push({ start: run[0].t, minutes }); } run = []; };
+            rows.forEach(r => { if (!r.clean) { close(); return; } if (run.length && (r.block !== run[0].block || r.t - run[run.length - 1].t > ISF_EVIDENCE.maxGapMin * 60000)) close(); run.push(r); }); close();
+            return { blocks: isfSpans.map((b, i) => ({ time: b.time, value: b.value, cleanStretches: found[i].length, cleanMinutes: Math.round(found[i].reduce((a, x) => a + x.minutes, 0)), lastCleanStart: found[i].length ? new Date(found[i][found[i].length - 1].start).toISOString() : null,
+                                                       evidence: found[i].length === 0 ? 'none' : found[i].length < ISF_EVIDENCE.enough ? 'few' : 'some' })), loopRecordsRead: rows.length, basis: ISF_EVIDENCE_BASIS };
+        };
         const OVERNIGHT_GAP_MIN = 60;
         const OVERNIGHT_CGM_GAP_BASIS = 'stretches of 60 min or more between two CGM readings (or from the last reading to the fetch: to null, openAtFetch true) that overlap 22:00 to 06:00 local; one row per night, keyed by the evening\'s date; minutes = the whole stretch, overnightMinutes = the part inside that night. No reading in the gap is not no low: figures for those hours come from the other nights (DEF-347) — declared only, nothing reads it';
         const buildOvernightCgmGaps = (glucose, startMs, endMs) => {
@@ -3888,6 +3919,7 @@
         const OWNER_LOW_ASKS = ['treatment', 'grams', 'hypoPreset', 'treatedBy', 'fsValue', 'fsTime', 'cgmNote'];
         const OWNER_SITTING_GAP_MIN = 45, OWNER_LOW_LOOKBACK_DAYS = 7;
         const OWNER_MEAL_ASKS = ['leadMin', 'entryMovedToEatingTime', 'note'];
+        const OWNER_PRIOR_BOLUS_ASK = 'priorBolus';
         const OWNER_QUESTION_TEXT = {
             treatment: 'What treated it (tabs / juice / honey / food / other / none)?',
             grams: 'How many grams?',
@@ -3901,7 +3933,8 @@
             note: 'Anything about this meal (composition, didn\'t finish)?',
             standingApproval: 'Standing calendar approval tonight: yes or no?',
             notes: 'Your read of the day, in a line or two?',
-            nightNote: 'Anything unusual that day (food, activity, illness, pod or sensor)?'
+            nightNote: 'Anything unusual that day (food, activity, illness, pod or sensor)?',
+            priorBolus: 'Was the insulin given before the first entry part of this meal, or a correction?'
         };
         const unansweredNights = (historyRows, fetchedAt) => {
             const none = { nights: [], lastSavedDate: null, lastSavedMs: null }, fetchMs = fetchedAt == null ? NaN : new Date(fetchedAt).getTime();
@@ -3930,10 +3963,12 @@
             const meals = [];
             entries.forEach(e => { const m = meals[meals.length - 1];
                 if (m && new Date(e.time) - new Date(m[m.length - 1].time) < OWNER_SITTING_GAP_MIN * 60000) m.push(e); else meals.push([e]); });
+            const priorOf = (m) => { const seen = new Set(), b = (mealPlans?.records || []).filter(r => r.priorUnpaired && m.some(e => e.time === r.firstEntryTime)).flatMap(r => r.priorUnpaired.boluses)
+                .filter(x => { const k = x.time + '|' + x.units; return seen.has(k) ? false : seen.add(k); }).sort((x, y) => new Date(x.time) - new Date(y.time)); return b.length ? b : null; };
             const items = runs.map((x, i) => ({ key: 'L' + (i + 1), kind: 'low', ref: { eventTime: x.e.time, runIndex: x.ri, nadirTime: x.run.nadirTime },
                     label: (inWindow(x.run.nadirTime) ? '' : monthDay(x.run.nadirTime) + ' ') + hhmm(x.run.nadirTime) + ' low, nadir ' + x.run.nadirBg + ' (' + hhmm(x.run.startTime) + '–' + hhmm(x.run.endTime) + ', ' + x.run.readings + ' readings)' + (x.e.suddenDrop?.possibleSensorLow === true ? ' — possible sensor low: fell ' + x.e.suddenDrop.fallMgdl + ' in 15 min, back up ' + x.e.suddenDrop.reboundMgdl + ' in 20 min, little insulin active; it counts as a low unless a meter says otherwise' : ''), asks: OWNER_LOW_ASKS.slice() }))
                 .concat(meals.map((r, i) => ({ key: 'M' + (i + 1), kind: 'meal', ref: { firstEntryTime: r[0].time, governingEntryTime: r[r.length - 1].governingEntryTime },
-                    label: hhmm(r[0].time) + ' meal, ' + r.reduce((a, e) => a + e.grams, 0) + ' g (' + r.length + ' entries' + (r.length > 1 ? ': ' + r.map(e => hhmm(e.time) + ' ' + e.grams + ' g').join(', ') : '') + ')', asks: OWNER_MEAL_ASKS.slice() })))
+                    label: hhmm(r[0].time) + ' meal, ' + r.reduce((a, e) => a + e.grams, 0) + ' g (' + r.length + ' entries' + (r.length > 1 ? ': ' + r.map(e => hhmm(e.time) + ' ' + e.grams + ' g').join(', ') : '') + ')' + (priorOf(r) ? ' — before it: ' + priorOf(r).map(b => b.units + ' U at ' + hhmm(b.time)).join(', ') : ''), asks: priorOf(r) ? OWNER_MEAL_ASKS.concat(OWNER_PRIOR_BOLUS_ASK) : OWNER_MEAL_ASKS.slice() })))
                 .concat(unanswered.nights.map((d, i) => ({ key: 'N' + (i + 1), kind: 'unansweredNight', ref: { date: d }, label: monthDay(d + 'T12:00:00') + ', not answered', asks: ['nightNote'] })))
                 .concat([{ key: 'G1', kind: 'standingApproval', ref: null, label: 'tonight', asks: ['standingApproval'] },
                          { key: 'G2', kind: 'notes', ref: null, label: 'the day', asks: ['notes'] }]);
@@ -4053,7 +4088,7 @@
                                 'mealPlans.repeatedMaxBolus (the mealPlans window) — DEF-334',
                                 'safetyFacts.overnightCgmGaps (the lowEvents window, openAtFetch) — DEF-347',
                                 'dayTypeOutcomes.bestWorst and mealResponse (the 28 complete days) — DEF-331, DEF-332',
-                                'dayTypeOutcomes.highDays (days, today, last7) — DEF-382', 'currentCOB (asOf, ageMin) — DEF-358'],
+                                'dayTypeOutcomes.highDays (days, today, last7) — DEF-382', 'currentCOB (asOf, ageMin) — DEF-358', 'safetyFacts.isfEvidence (the lowEvents window) — DEF-383'],
                 notClockDependent: ['presetCatalog — a stored profile document; no clock is read (v4.2.5)', 'sleepModeObserved — the records\' own timestamps only; asOf marks a night still open at fetch (DEF-282)',
                                     'sleepModeObserved.nights[].hypoEntries and hypoEntryBands — the records\' own timestamps only (DEF-310)',
                                     'presetCatalog presets[].insulinEffect — a stored profile document; no clock is read (DEF-307)',
@@ -14569,7 +14604,7 @@
                 if (primaryBundlesCheck.length === 0 && !hasUrgent && basalRatioOk && tirOk && veryLowOk && !hasSignificantSignals && !hasDivergences) {
                     return atExportBoundary({
                         meta: {
-                            version: '4.11.0',
+                            version: '4.12.0',
                             timestamp: new Date().toISOString(),
                             localTimestamp: new Date().toLocaleString(),
                             analysisWindow: config.basalSignalWindow || 7,
@@ -15102,7 +15137,7 @@
                 // Assemble structured export
                 const structured = {
                     meta: {
-                        version: '4.11.0',
+                        version: '4.12.0',
                         timestamp: new Date().toISOString(),
                         localTimestamp: new Date().toLocaleString(),
                         analysisWindow: config?.analysisWindow || 7,
@@ -20680,7 +20715,7 @@
                                     <h1 className="text-2xl font-bold text-white mb-1">
                                         Daily Insulin Settings Review
                                     </h1>
-                                    <p className="text-gray-400 text-sm">v4.11.0 — time at 220 and 250 by day, carbs on board at the fetch, and the range behind the monthly TIR</p>
+                                    <p className="text-gray-400 text-sm">v4.12.0 — how much clean evidence each ISF block has, and insulin given before the first carb entry</p>
                                     {/* [DS-FETCH-SCREEN-START] DEF-273 (v4.2.1): the devicestatus fetch, chunk by chunk, where the owner can see it. */}
                                     {analysisResults?.nightscoutData?.deviceStatusFetch && (
                                         <p className="text-gray-500 text-xs mt-1">
