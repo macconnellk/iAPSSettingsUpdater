@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Daily Insulin Settings Review v4.13.0</title>
+    <title>Daily Insulin Settings Review v4.14.0</title>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
     <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
@@ -3024,7 +3024,7 @@
             const r3 = (x) => x === null ? null : parseFloat(x.toFixed(3));
             const upper = (expected !== null && expected > 0) ? delivered / expected : null;
             const lower = (expected !== null && expected > 0) ? (determinate ? upper : pairedUnits / expected) : null;
-            const presetAt = overrideObserved ? overrideAtTime(overrideObserved, firstAt) : { active: null, percent: null, preset: null };
+            const presetAt = overrideObserved ? overrideAtEntry(overrideObserved, firstAt) : { active: null, percent: null, preset: null };
             const presetAtFirstEntry = { ...presetAt,
                 crScaled: (presetAt.active === true && Number.isFinite(presetAt.percent) && expected !== null) ? r3(expected * presetAt.percent / 100) : null };
             return {
@@ -4611,7 +4611,7 @@
             if (cur) { cur.endMs = null; cur.endBasis = 'open_at_fetch'; episodes.push(cur); }
             episodes.forEach(ep => {
                 const m = exercises.find(e => !e.used && Math.abs(e.t - ep.startMs) <= 10 * 60000);
-                if (m) { m.used = true; ep.preset = m.preset; ep.durationMin = m.durationMin; ep.sources = ['devicestatus.reason', 'treatments']; }
+                if (m) { m.used = true; ep.recordMs = m.t; ep.preset = m.preset; ep.durationMin = m.durationMin; ep.sources = ['devicestatus.reason', 'treatments']; }
             });
             // DEF-280 (v4.2.5): one preset handing straight to another (a successor chain, or a hand start
             // over a running preset) writes no Override Off, so the walk above merged both runs under the
@@ -4681,6 +4681,18 @@
             const ep = (observed._episodes || []).find(e => e.startMs <= t && (e.endMs === null || t < e.endMs || (t === e.endMs && e.endBasis !== 'next_preset_start'))) || null;
             return { active: true, percent: pick.parsed.percent ?? (ep ? ep.percent : null), preset: ep ? ep.preset : null };
         };
+        // DEF-399: the loop reads a new preset one cycle after it starts, and a meal is often entered in that gap: the Dec 30
+        // dinner, 3 s after a 120 % preset, read the old preset's 90 % under the new one's name. A carb entry is dosed on the
+        // new preset, so it reads the first loop row after the start. Rescue and event lookups stay on overrideAtTime.
+        const overrideStartMs = (ep) => Number.isFinite(ep.recordMs) ? Math.min(ep.startMs, ep.recordMs) : ep.startMs;
+        const overrideAtEntry = (observed, dateLike) => {
+            const base = overrideAtTime(observed, dateLike), t = new Date(dateLike).getTime(); if (!Number.isFinite(t)) return base;
+            const rows = observed?._rows || [], ep = (observed?._episodes || []).find(e => e.sources.includes('devicestatus.reason') && overrideStartMs(e) <= t && (e.endMs === null || t < e.endMs)) || null;
+            if (!ep || rows.some(r => r.t >= overrideStartMs(ep) && r.t <= t)) return base;
+            const next = rows.find(r => r.parsed.active === true && r.t > t && r.t <= t + OVERRIDE_ROW_HOLD_MIN * 60000 && (ep.endMs === null || r.t < ep.endMs)) || null;
+            if (!next) return base;
+            return { active: true, percent: next.parsed.percent ?? ep.percent, preset: ep.preset, readFrom: 'first loop row after the preset started' };
+        };
         // DEF-368: what a preset changes against base, on paper. A review read a 90 % preset as having cost a lunch its
         // insulin when the entry was delivered at 1.06 of plan; the export had no figure, so the session estimated one.
         // The middleware's own basal cut rides in the same Basal was/now token (it differs with no override on only, and
@@ -4714,9 +4726,10 @@
                     const heldMs = Math.min(active[i + 1] ? active[i + 1].t : endMs, endMs, r.t + holdMs) - r.t;
                     units += b.was * (factor - 1) * heldMs / 3600000; coveredMs += heldMs; if (r.parsed.middlewareBasalCut === true) cutMs += heldMs;
                 });
-                const entries = planEntries.filter(x => x.ms >= ep.startMs && x.ms < endMs).map(({ e, rec, ms }) => {
-                    const row = active.filter(r => r.t <= ms && ms - r.t <= holdMs).pop() || null;
-                    const f = row ? overrideCrFactor(row.parsed) : { factor: null, basis: 'no loop row in the 15 min before the entry' };
+                const entries = planEntries.filter(x => x.ms >= overrideStartMs(ep) && x.ms < endMs).map(({ e, rec, ms }) => {
+                    const before = active.filter(r => r.t <= ms), later = !before.length && active.length && active[0].t - ms <= holdMs ? active[0] : null;
+                    const row = before.filter(r => ms - r.t <= holdMs).pop() || later, cr = row ? overrideCrFactor(row.parsed) : null;
+                    const f = cr === null ? { factor: null, basis: 'no loop row in the 15 min before the entry' } : row === later ? { ...cr, basis: cr.basis + ', first loop row after the preset started' } : cr;
                     const planned = e.cr > 0 ? e.grams / e.cr : null, atPreset = planned !== null && f.factor !== null ? planned * f.factor : null;
                     return { time: e.time, grams: e.grams, crFactor: rounded(f.factor, 1000), crFactorBasis: f.basis, plannedUnits: rounded(planned, 100), plannedAtPresetUnits: rounded(atPreset, 100),
                              changeUnits: atPreset === null ? null : rounded(atPreset - planned, 100), deliveredShareOfPlan: rounded(rec.deliveredShareOfPlan, 100), openAtFetch: rec.openAtFetch };
@@ -5714,6 +5727,7 @@
             // R13: the prior's scale is read over the fasted core (00–05). Hours 22–23 carry the dinner correction tail
             // (Oct 1: correctionDominatedShare 0.84 / 0.54) and the Part C night balance agrees with 00–05, not 22–05.
             // The wide range still pools like a night hour and is declared beside the scale for comparison.
+            const MEASURED_SHORT_UH = 0.05;
             const isNightHour = (h) => inHourRange(h, cfg.nightHours);
             const isWideNightHour = (h) => inHourRange(h, cfg.nightHoursWide || cfg.nightHours);
             const nightHourList = Array.from({ length: 24 }, (_, h) => h).filter(isNightHour);
@@ -5761,6 +5775,11 @@
                 p._est = est; p._estDosed = estDosed;
             });
             perHour.forEach(p => { p.observedRequirementUh = r3(p.observedRequirementUh); p.iqrUh = r3(p.iqrUh); p.observedRequirementUhDosed = r3(p.observedRequirementUhDosed); });
+            perHour.forEach(p => {
+                p.measuredGapUh = p.observedRequirementUh === null || typeof p._sched !== 'number' ? null : r3(p.observedRequirementUh - p._sched);
+                p.measuredShort = p.measuredGapUh === null || p.gapUh === null || p.correctionDominatedShare === null ? null
+                    : p.measuredGapUh >= MEASURED_SHORT_UH && p.gapUh >= MEASURED_SHORT_UH && p.correctionDominatedShare <= cfg.basalDominatedShareMax;
+            });
             // A8: daily roll-up
             const scheduledU = computeBasalDailyTotal(basalSchedule);
             const ests = perHour.map(p => p._est).filter(x => x !== null);
@@ -5841,6 +5860,7 @@
                 perHour, daily, shareOfTDD, shape,
                 corroboration: { nightBalance, requirementGap: 'see requirementGap — history-dependent, UNAVAILABLE on a degraded run' },
                 logSlots: { date: logDate, slots: logSlots },
+                measuredShortBasis: 'perHour[].measuredGapUh = observedRequirementUh − scheduledUh, the readings alone, without the night scale that gapUh also holds; null with no reading. perHour[].measuredShort = both it and gapUh at ' + MEASURED_SHORT_UH + ' U/h or more on an hour whose correctionDominatedShare is ' + cfg.basalDominatedShareMax + ' or less; null when one of them is null, and null is not met. It is one night\'s reading of one condition of the second basal step (owner, Dec 29): it proposes nothing (DEF-390) — declared only, nothing reads it',
                 sleepModeBasis: 'sleep mode read at the basal delivery hour (reading time − basalEffectLagH): perHour sleepModeShare / hypoModeShare over the readings and fetch days that hour\'s estimate used, each read on the devicestatus record before its delivery time (pooled history days carry no readings and are not counted); null when none is readable (DEF-282 r2)'
             };
         };
@@ -14662,7 +14682,7 @@
                 if (primaryBundlesCheck.length === 0 && !hasUrgent && basalRatioOk && tirOk && veryLowOk && !hasSignificantSignals && !hasDivergences) {
                     return atExportBoundary({
                         meta: {
-                            version: '4.13.0',
+                            version: '4.14.0',
                             timestamp: new Date().toISOString(),
                             localTimestamp: new Date().toLocaleString(),
                             analysisWindow: config.basalSignalWindow || 7,
@@ -15195,7 +15215,7 @@
                 // Assemble structured export
                 const structured = {
                     meta: {
-                        version: '4.13.0',
+                        version: '4.14.0',
                         timestamp: new Date().toISOString(),
                         localTimestamp: new Date().toLocaleString(),
                         analysisWindow: config?.analysisWindow || 7,
@@ -20773,7 +20793,7 @@
                                     <h1 className="text-2xl font-bold text-white mb-1">
                                         Daily Insulin Settings Review
                                     </h1>
-                                    <p className="text-gray-400 text-sm">v4.13.0 — how each ISF block is holding up in both directions, and the calculator note on each carb entry</p>
+                                    <p className="text-gray-400 text-sm">v4.14.0 — each basal hour says whether its own readings show it short, and a meal entered as a preset starts reads that preset</p>
                                     {/* [DS-FETCH-SCREEN-START] DEF-273 (v4.2.1): the devicestatus fetch, chunk by chunk, where the owner can see it. */}
                                     {analysisResults?.nightscoutData?.deviceStatusFetch && (
                                         <p className="text-gray-500 text-xs mt-1">
